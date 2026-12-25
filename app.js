@@ -70,10 +70,29 @@ function bindEvents() {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
+  $('fItemSelect').addEventListener('change', () => {
+    const picked = $('fItemSelect').value;
+    if (picked) {
+      selectItemName(picked);
+    }
+  });
   $('fItem').addEventListener('input', () => {
+    const val = $('fItem').value.trim();
+    const sel = $('fItemSelect');
+    sel.value = [...sel.options].some((o) => o.value === val) ? val : '';
+    renderItemSuggestions(val);
     renderUnitChips();
     renderVendorChips();
     autoFillReferencePrice(true);
+  });
+  $('fItem').addEventListener('focus', () => {
+    const val = $('fItem').value.trim();
+    if (val) renderItemSuggestions(val);
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.combo-wrap')) {
+      $('itemSuggestList').classList.add('hidden');
+    }
   });
   $('fUnit').addEventListener('input', () => {
     renderVendorChips();
@@ -162,21 +181,70 @@ function renderMasterSelectors() {
     siteSel.value = sites[0].siteName;
   }
 
-  // 去重工項填入 datalist
+  // 去重工項填入原生 <select>（iOS Safari / iOS Chrome / Android 皆 100% 支援原生滾輪選單）
   const uniqueItems = [...new Set(items.map((x) => x.item).filter(Boolean))];
-  const dl = $('itemDatalist');
-  dl.innerHTML = '';
+  const itemSel = $('fItemSelect');
+  const prevItem = $('fItem').value.trim();
+  itemSel.innerHTML = `<option value="">— 點此下拉選擇主檔工項（共 ${uniqueItems.length} 種）—</option>`;
   for (const name of uniqueItems) {
+    const matched = items.filter((x) => x.item === name);
+    const units = [...new Set(matched.map((x) => x.unit).filter(Boolean))];
+    const vendors = [...new Set(matched.map((x) => x.vendor).filter(Boolean))];
+    const meta = [units.join('/'), vendors.length > 1 ? `${vendors.length}家比價` : ''].filter(Boolean).join('｜');
     const opt = document.createElement('option');
     opt.value = name;
-    dl.appendChild(opt);
+    opt.textContent = meta ? `${name}（${meta}）` : name;
+    itemSel.appendChild(opt);
+  }
+  if (prevItem && uniqueItems.includes(prevItem)) {
+    itemSel.value = prevItem;
   }
   $('itemQuickHint').textContent = uniqueItems.length
-    ? `本機已快取 ${uniqueItems.length} 種主檔工項（離線可搜尋）`
-    : '尚未同步主檔，仍可手動輸入工項與單位';
+    ? `本機已快取 ${uniqueItems.length} 種主檔工項（離線可下拉或關鍵字搜尋）`
+    : '尚未同步主檔，請先至「⚙️ 設定同步」同步成本資料庫';
 
   renderUnitChips();
   renderVendorChips();
+}
+
+function selectItemName(name) {
+  $('fItem').value = name;
+  $('fItemSelect').value = name;
+  $('itemSuggestList').classList.add('hidden');
+  // 切換工項時清空舊單位與舊廠商，避免殘留前一個工項的單位
+  $('fUnit').value = '';
+  $('fVendor').value = '';
+  renderUnitChips();
+  renderVendorChips();
+  autoFillReferencePrice(true);
+}
+
+function renderItemSuggestions(keyword) {
+  const box = $('itemSuggestList');
+  const kw = String(keyword || '').trim().toLowerCase();
+  if (!kw) {
+    box.classList.add('hidden');
+    return;
+  }
+  const items = state.master.items || [];
+  const uniqueItems = [...new Set(items.map((x) => x.item).filter(Boolean))];
+  const hits = uniqueItems.filter((name) => name.toLowerCase().includes(kw)).slice(0, 12);
+  if (!hits.length || (hits.length === 1 && hits[0].toLowerCase() === kw)) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.innerHTML = '';
+  for (const name of hits) {
+    const matched = items.filter((x) => x.item === name);
+    const units = [...new Set(matched.map((x) => x.unit).filter(Boolean))].join('/');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'suggest-item';
+    btn.innerHTML = `<span>${escapeHtml(name)}</span><span class="suggest-sub">${escapeHtml(units)}</span>`;
+    btn.addEventListener('click', () => selectItemName(name));
+    box.appendChild(btn);
+  }
+  box.classList.remove('hidden');
 }
 
 function renderUnitChips() {
@@ -345,6 +413,8 @@ function resetForm(keepSiteAndDate = false) {
   if (keepSiteAndDate && prevSite) $('fSite').value = prevSite;
   $('unitChips').innerHTML = '';
   $('vendorChips').innerHTML = '';
+  $('itemSuggestList').classList.add('hidden');
+  $('fItemSelect').value = '';
   $('refPriceDisplay').textContent = '—';
   $('formErrorBox').classList.add('hidden');
   recalcPreview();
@@ -358,6 +428,8 @@ function loadRecordForEdit(uuid) {
   $('fSite').value = rec.siteName;
   $('fDate').value = rec.date;
   $('fItem').value = rec.item;
+  const sel = $('fItemSelect');
+  sel.value = [...sel.options].some((o) => o.value === rec.item) ? rec.item : '';
   $('fQty').value = rec.qty;
   $('fUnit').value = rec.unit;
   $('fVendor').value = rec.vendor;

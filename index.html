@@ -52,9 +52,14 @@
         </div>
 
         <div class="field">
-          <label for="fItem">工項（可輸入關鍵字搜尋或手打）<span class="req">*</span></label>
-          <input type="text" id="fItem" list="itemDatalist" placeholder="例：200型怪手、元鼎5T、定穎預拌混凝土" autocomplete="off" required />
-          <datalist id="itemDatalist"></datalist>
+          <label for="fItemSelect">工項（可直接下拉選取，或在下方輸入搜尋／自訂）<span class="req">*</span></label>
+          <select id="fItemSelect" style="margin-bottom:8px;">
+            <option value="">— 點此下拉選擇主檔工項 —</option>
+          </select>
+          <div class="combo-wrap">
+            <input type="text" id="fItem" placeholder="或輸入關鍵字篩選／手打新工項（例：怪手、元鼎5T）" autocomplete="off" required />
+            <div id="itemSuggestList" class="suggest-list hidden"></div>
+          </div>
           <div id="itemQuickHint" class="helper-text"></div>
         </div>
 

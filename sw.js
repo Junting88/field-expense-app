@@ -2,7 +2,7 @@
  * Service Worker — 離線優先快取（Android Chrome & iPhone Safari 皆適用）
  * 首次有網路開啟時將所有核心介面快取至手機本機，無網路時仍可直接開啟填單。
  */
-const CACHE_NAME = 'field-expense-pwa-v1.1.0';
+const CACHE_NAME = 'field-expense-pwa-v1.2.0';
 const CORE_ASSETS = [
   './',
   './index.html',
