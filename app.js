@@ -33,10 +33,17 @@ async function init() {
   $('cfgSecret').value = state.settings.apiSecret || '';
   $('fDate').value = getTodayLocalISO();
 
+  const paired = await tryAutoPairFromHash();
+
   renderMasterSelectors();
   renderQueueAndHistory();
   renderDiagnostics();
   recalcPreview();
+
+  if (paired) {
+    switchTab('settings');
+    await handleSyncMaster(true);
+  }
 }
 
 function registerServiceWorker() {
@@ -97,8 +104,9 @@ function bindEvents() {
     showToast('已清除本機留底紀錄');
   });
 
+  $('btnPastePair').addEventListener('click', handleManualPastePair);
   $('btnSaveCfg').addEventListener('click', handleSaveSettings);
-  $('btnSyncMaster').addEventListener('click', handleSyncMaster);
+  $('btnSyncMaster').addEventListener('click', () => handleSyncMaster(false));
 }
 
 function switchTab(tabName) {
@@ -517,6 +525,70 @@ function showSyncAlert(type, htmlMsg) {
 // 設定儲存與主檔同步
 // ============================================================================
 
+// ============================================================================
+// QR Code / #pair 零外洩自動配對（Hash 片段不會送至 GitHub 伺服器，讀完立即清除）
+// ============================================================================
+
+function decodePairingToken(rawInput) {
+  const txt = String(rawInput || '').trim();
+  const idx = txt.indexOf('#pair=');
+  const b64url = idx !== -1 ? txt.slice(idx + 6).trim() : txt.replace(/^pair=/, '').trim();
+  if (!b64url || !/^[A-Za-z0-9\-_]+$/.test(b64url)) {
+    throw new Error('配對碼格式無效');
+  }
+  const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64url.length + 3) % 4);
+  const jsonStr = new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+  const obj = JSON.parse(jsonStr);
+  const apiUrl = obj.u
+    ? String(obj.u).trim()
+    : (obj.d ? `https://script.google.com/macros/s/${String(obj.d).trim()}/exec` : '');
+  const apiSecret = String(obj.s || '').trim();
+  return { apiUrl, apiSecret };
+}
+
+async function applyPairingToken(rawInput) {
+  const { apiUrl, apiSecret } = decodePairingToken(rawInput);
+  const check = validateApiSettings(apiUrl, apiSecret);
+  if (!check.ok) {
+    throw new Error(check.errors.join('；'));
+  }
+  state.settings = { apiUrl, apiSecret };
+  await LocalDB.setKV('settings', state.settings);
+  $('cfgUrl').value = apiUrl;
+  $('cfgSecret').value = apiSecret;
+  return true;
+}
+
+async function tryAutoPairFromHash() {
+  const hash = window.location.hash || '';
+  if (!hash.startsWith('#pair=')) return false;
+  // 先立刻清除網址列與歷史紀錄中的密鑰片段
+  try {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+  } catch (_) {}
+  try {
+    await applyPairingToken(hash);
+    showToast('🔐 已透過 QR Code 自動帶入安全設定，正在同步主檔…');
+    return true;
+  } catch (err) {
+    alert('QR Code 配對失敗：' + (err.message || String(err)));
+    return false;
+  }
+}
+
+async function handleManualPastePair() {
+  const input = prompt('請貼上從試算表「🏗️ 工程管理 → 產生手機配對 QR Code」複製的配對連結或配對碼：');
+  if (!input) return;
+  try {
+    await applyPairingToken(input);
+    renderDiagnostics();
+    showToast('🔐 配對成功，正在同步最新主檔…');
+    await handleSyncMaster(true);
+  } catch (err) {
+    alert('配對碼解析失敗：' + (err.message || String(err)));
+  }
+}
+
 async function handleSaveSettings() {
   const apiUrl = $('cfgUrl').value.trim();
   const apiSecret = $('cfgSecret').value.trim();
@@ -531,12 +603,14 @@ async function handleSaveSettings() {
   showToast('✅ 已安全儲存連線設定於本機');
 }
 
-async function handleSyncMaster() {
+async function handleSyncMaster(skipSavePrompt = false) {
   if (!navigator.onLine) {
     alert('目前無網路，請於有網路時同步最新成本資料庫與工區清單。');
     return;
   }
-  await handleSaveSettings();
+  if (!skipSavePrompt) {
+    await handleSaveSettings();
+  }
   const check = validateApiSettings(state.settings.apiUrl, state.settings.apiSecret);
   if (!check.ok) return;
 
