@@ -60,9 +60,35 @@ export const LocalDB = (() => {
     async deleteOutbox(uuid) {
       await withStore('outbox', 'readwrite', (s) => s.delete(uuid));
     },
+    async deleteOutboxByProject(projectId) {
+      const rows = await this.getAllOutbox();
+      const targets = rows.filter((r) => r.projectId === projectId);
+      if (!targets.length) return;
+      const db = await open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('outbox', 'readwrite');
+        const store = tx.objectStore('outbox');
+        for (const r of targets) store.delete(r.uuid);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    },
     async getAllHistory() {
       const rows = await withStore('history', 'readonly', (s) => s.getAll());
       return (rows || []).sort((a, b) => (b.syncedAt || 0) - (a.syncedAt || 0));
+    },
+    async deleteHistoryByProject(projectId) {
+      const rows = await this.getAllHistory();
+      const targets = rows.filter((r) => r.projectId === projectId);
+      if (!targets.length) return;
+      const db = await open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('history', 'readwrite');
+        const store = tx.objectStore('history');
+        for (const r of targets) store.delete(r.uuid);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
     },
     async moveOutboxToHistory(record, syncMeta) {
       const db = await open();

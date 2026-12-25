@@ -1,8 +1,8 @@
 /**
- * Service Worker — v1.3.0
+ * Service Worker — v1.4.0（多標案 1 秒切換＋安全結案移除版）
  * 有網路時優先取得最新版並更新快取；無網路（飛航模式／山區工地）立刻讀取本機離線快取。
  */
-const CACHE_NAME = 'field-expense-pwa-v1.3.1';
+const CACHE_NAME = 'field-expense-pwa-v1.4.0';
 const CORE_ASSETS = [
   './',
   './index.html',

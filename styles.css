@@ -67,6 +67,113 @@ html, body {
 .net-pill.online { background: #15803d; color: #fff; }
 .net-pill.offline { background: #b45309; color: #fff; }
 
+.project-bar {
+  position: sticky;
+  top: calc(52px + env(safe-area-inset-top));
+  z-index: 19;
+  background: var(--navy-dark);
+  color: #fff;
+  padding: 8px 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+}
+
+.project-bar-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: #fbbf24;
+  white-space: nowrap;
+}
+
+.project-bar select {
+  flex: 1;
+  min-height: 38px;
+  padding: 6px 10px;
+  font-size: 15px;
+  font-weight: 700;
+  background: #fff;
+  color: var(--navy-dark);
+  border: none;
+  border-radius: 8px;
+}
+
+.project-add-btn {
+  min-height: 38px;
+  padding: 0 12px;
+  border: 1.5px solid rgba(255, 255, 255, 0.5);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.project-card {
+  border: 1.5px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 12px;
+  margin-bottom: 10px;
+  background: #fff;
+}
+
+.project-card.active {
+  border-color: var(--navy);
+  background: #f0f7ff;
+}
+
+.project-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.project-card-name {
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--navy-dark);
+  word-break: break-all;
+}
+
+.project-card-meta {
+  font-size: 12px;
+  color: #475569;
+  line-height: 1.6;
+}
+
+.project-card-actions {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inline-panel {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fff;
+  border: 1.5px solid #cbd5e1;
+}
+
+.inline-panel.danger {
+  background: #fef2f2;
+  border-color: #ef4444;
+}
+
+.inline-panel-actions {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 main {
   max-width: 640px;
   margin: 0 auto;

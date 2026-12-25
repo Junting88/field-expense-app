@@ -19,6 +19,14 @@
     <span id="netStatus" class="net-pill">檢查網路…</span>
   </header>
 
+  <div class="project-bar" aria-label="標案切換抬頭">
+    <span class="project-bar-label">📁 標案</span>
+    <select id="projectSwitcher" aria-label="切換目前標案">
+      <option value="">— 尚未綁定標案 —</option>
+    </select>
+    <button type="button" id="btnQuickAddProject" class="project-add-btn">＋新增</button>
+  </div>
+
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <main>
@@ -125,21 +133,29 @@
 
     <!-- 分頁 2：待傳佇列與歷史 -->
     <section id="view-queue" class="view">
+      <div id="otherProjectsQueueNotice" class="alert alert-warn hidden"></div>
       <div class="card">
         <div class="card-title">
-          <span>📤 手機本機待傳佇列（<span id="outboxCountLabel">0</span> 筆）</span>
+          <span>📤 <span id="queueProjectName">本標案</span>待傳佇列（<span id="outboxCountLabel">0</span> 筆）</span>
         </div>
         <div id="syncAlertBox" class="alert hidden"></div>
         <button type="button" id="btnSyncAll" class="btn btn-success" style="margin-bottom:12px;">
-          🛡️ 全部檢查無誤並安全上傳至試算表
+          🛡️ 全部檢查無誤並安全上傳至目前標案試算表
         </button>
         <div id="outboxList"></div>
       </div>
 
       <div class="card">
         <div class="card-title">
-          <span>✅ 已同步留底紀錄</span>
+          <span>✅ 已同步留底紀錄（目前標案）</span>
           <button type="button" id="btnClearHistory" class="btn btn-outline btn-sm">清除留底</button>
+        </div>
+        <div id="clearHistoryConfirm" class="inline-panel danger hidden" style="margin-bottom:10px;">
+          <div style="font-size:13px;font-weight:700;color:#991b1b;">確定要清除目前標案的本機已同步留底嗎？（完全不影響雲端試算表資料）</div>
+          <div class="inline-panel-actions">
+            <button type="button" id="btnConfirmClearHistory" class="btn btn-danger">確定清除</button>
+            <button type="button" id="btnCancelClearHistory" class="btn btn-outline btn-sm">取消</button>
+          </div>
         </div>
         <div id="historyList"></div>
       </div>
@@ -150,22 +166,40 @@
       <div id="cfgAlertBox" class="alert hidden"></div>
 
       <div class="card">
-        <div class="card-title">⚡ 一鍵快速配對（iPhone 桌面 App 推薦）</div>
+        <div class="card-title">
+          <span>📋 已綁定標案清單（<span id="projectCountLabel">0</span> 案）</span>
+          <button type="button" id="btnNewManualProject" class="btn btn-outline btn-sm">＋手動新增</button>
+        </div>
         <p class="helper-text" style="margin-top:0;margin-bottom:10px;">
-          從電腦試算表「🏗️ 工程管理 → 📱 產生手機配對 QR Code」點「複製配對連結」，直接長按貼進下方框框即可一次帶入網址與密鑰並同步！
+          支援 A、B、C 多標案同時記帳且完全隔離不混帳。標案結束結案時，點該案「🗑️ 結案移除」即可從手機移除（不影響雲端試算表歷史資料）。
+        </p>
+        <div id="projectList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">⚡ 新增／綁定標案（掃 QR Code 或貼上配對連結）</div>
+        <p class="helper-text" style="margin-top:0;margin-bottom:10px;">
+          貼上新標案的配對連結會<strong>自動新增一筆標案</strong>（不會覆蓋舊標案）；貼上相同標案則更新其密鑰。
         </p>
         <div class="field">
           <label for="cfgPairInput">貼上配對連結（https://...#pair=...）</label>
           <input type="text" id="cfgPairInput" placeholder="長按此處貼上配對連結" autocomplete="off" />
         </div>
-        <button type="button" id="btnApplyPair" class="btn btn-success">🔓 套用配對並立即同步主檔</button>
+        <button type="button" id="btnApplyPair" class="btn btn-success">🔓 新增／套用配對並立即同步主檔</button>
       </div>
 
       <div class="card">
-        <div class="card-title">🔐 雲端試算表安全連線設定（手動檢視）</div>
+        <div class="card-title">
+          <span id="cfgFormTitle">🔐 目前標案安全連線設定</span>
+        </div>
         <p class="helper-text" style="margin-top:0;margin-bottom:12px;">
           設定值僅儲存於您本機手機內存（IndexedDB），絕不外傳。所有連線皆強制 HTTPS 並附加 HMAC-SHA256 防竄改簽章。
         </p>
+        <input type="hidden" id="cfgEditingMode" value="active" />
+        <div class="field">
+          <label for="cfgProjectName">標案顯示名稱（方便抬頭區分 A / B / C 案）</label>
+          <input type="text" id="cfgProjectName" placeholder="例：花蓮豐田標案（留空則同步時自動抓試算表檔名）" autocomplete="off" />
+        </div>
         <div class="field">
           <label for="cfgUrl">Google Apps Script Web App 網址（https://.../exec）</label>
           <input type="url" id="cfgUrl" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off" />
@@ -175,9 +209,9 @@
           <input type="password" id="cfgSecret" placeholder="貼上 64 字元隨機密鑰" autocomplete="off" />
         </div>
         <div class="btn-stack">
-          <button type="button" id="btnSaveCfg" class="btn btn-primary">💾 儲存本機連線設定</button>
-          <button type="button" id="btnSyncMaster" class="btn btn-accent">🔄 同步最新「成本資料庫」與工區清單</button>
-          <button type="button" id="btnExportPair" class="btn btn-outline">📋 複製目前設定成配對碼（轉貼至桌面 App 用）</button>
+          <button type="button" id="btnSaveCfg" class="btn btn-primary">💾 儲存此標案連線設定</button>
+          <button type="button" id="btnSyncMaster" class="btn btn-accent">🔄 同步目前標案「成本資料庫」與工區清單</button>
+          <button type="button" id="btnExportPair" class="btn btn-outline">📋 複製目前標案配對碼（轉貼至桌面 App 用）</button>
         </div>
       </div>
 

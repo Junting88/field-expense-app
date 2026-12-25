@@ -6,17 +6,65 @@ import {
   buildSignedRequest
 } from './security.js';
 
+const APP_VERSION = 'v1.4.0（多標案 1 秒切換＋結案移除版）';
+
 const state = {
-  settings: { apiUrl: '', apiSecret: '' },
-  master: { sites: [], items: [], syncedAt: null },
-  outbox: [],
-  history: []
+  projects: [],        // [{ id, name, customName, apiUrl, apiSecret, master: { sites, items, syncedAt }, createdAt }]
+  activeProjectId: '',
+  outbox: [],          // 每筆皆含 projectId
+  history: [],         // 每筆皆含 projectId
+  ui: {
+    renamingProjectId: '',
+    removingProjectId: '',
+    deletingOutboxUuid: ''
+  }
 };
 
 const $ = (id) => document.getElementById(id);
 
 // ============================================================================
-// 初始化與 Service Worker 離線註冊
+// 標案輔助存取
+// ============================================================================
+
+function getActiveProject() {
+  if (!state.projects.length) return null;
+  return state.projects.find((p) => p.id === state.activeProjectId) || state.projects[0] || null;
+}
+
+function getActiveMaster() {
+  const proj = getActiveProject();
+  return (proj && proj.master) ? proj.master : { sites: [], items: [], syncedAt: null };
+}
+
+function getActiveOutbox() {
+  const proj = getActiveProject();
+  if (!proj) return [];
+  return state.outbox.filter((r) => r.projectId === proj.id);
+}
+
+function getActiveHistory() {
+  const proj = getActiveProject();
+  if (!proj) return [];
+  return state.history.filter((r) => r.projectId === proj.id);
+}
+
+function normalizeUrl(u) {
+  return String(u || '').trim().replace(/\/+$/, '');
+}
+
+function deriveProjectId(apiUrl) {
+  const m = String(apiUrl || '').match(/\/macros\/s\/([a-zA-Z0-9_\-]+)\/exec/);
+  if (m) return 'proj_' + m[1].slice(0, 24);
+  return 'proj_' + generateUUID().slice(0, 12);
+}
+
+async function persistProjects() {
+  await LocalDB.setKV('projects', state.projects);
+  await LocalDB.setKV('activeProjectId', state.activeProjectId);
+}
+
+// ============================================================================
+// 初始化與舊版單標案資料無痛自動遷移
 // ============================================================================
 
 async function init() {
@@ -24,25 +72,78 @@ async function init() {
   bindEvents();
   updateOnlineStatus();
 
-  state.settings = await LocalDB.getKV('settings', { apiUrl: '', apiSecret: '' });
-  state.master = await LocalDB.getKV('master', { sites: [], items: [], syncedAt: null });
-  state.outbox = await LocalDB.getAllOutbox();
-  state.history = await LocalDB.getAllHistory();
+  await loadAndMigrateState();
 
-  $('cfgUrl').value = state.settings.apiUrl || '';
-  $('cfgSecret').value = state.settings.apiSecret || '';
   $('fDate').value = getTodayLocalISO();
 
   const paired = await tryAutoPairFromHash();
 
-  renderMasterSelectors();
-  renderQueueAndHistory();
-  renderDiagnostics();
-  recalcPreview();
+  renderAll();
 
   if (paired) {
     switchTab('settings');
     await handleSyncMaster(true);
+  }
+}
+
+async function loadAndMigrateState() {
+  const savedProjects = await LocalDB.getKV('projects', null);
+  const savedActiveId = await LocalDB.getKV('activeProjectId', '');
+  state.outbox = await LocalDB.getAllOutbox();
+  state.history = await LocalDB.getAllHistory();
+
+  if (Array.isArray(savedProjects)) {
+    state.projects = savedProjects;
+    state.activeProjectId = savedActiveId || (savedProjects[0] ? savedProjects[0].id : '');
+  } else {
+    // 自動無痛遷移舊版 v1.3.x 單標案設定與主檔快取
+    const legacySettings = await LocalDB.getKV('settings', { apiUrl: '', apiSecret: '' });
+    const legacyMaster = await LocalDB.getKV('master', { sites: [], items: [], syncedAt: null });
+    const hasLegacy = Boolean(
+      (legacySettings && (legacySettings.apiUrl || legacySettings.apiSecret)) ||
+      (legacyMaster && ((legacyMaster.sites && legacyMaster.sites.length) || (legacyMaster.items && legacyMaster.items.length)))
+    );
+
+    if (hasLegacy) {
+      const migratedId = deriveProjectId(legacySettings.apiUrl || '');
+      const migrated = {
+        id: migratedId,
+        name: '預設標案 #1',
+        customName: false,
+        apiUrl: String(legacySettings.apiUrl || '').trim(),
+        apiSecret: String(legacySettings.apiSecret || '').trim(),
+        master: {
+          sites: Array.isArray(legacyMaster.sites) ? legacyMaster.sites : [],
+          items: Array.isArray(legacyMaster.items) ? legacyMaster.items : [],
+          syncedAt: legacyMaster.syncedAt || null
+        },
+        createdAt: Date.now()
+      };
+      state.projects = [migrated];
+      state.activeProjectId = migratedId;
+      await persistProjects();
+
+      // 幫舊版未標記 projectId 的待傳紀錄補上標案歸屬
+      let outboxTouched = false;
+      for (const rec of state.outbox) {
+        if (!rec.projectId) {
+          rec.projectId = migratedId;
+          await LocalDB.putOutbox(rec);
+          outboxTouched = true;
+        }
+      }
+      if (outboxTouched) state.outbox = await LocalDB.getAllOutbox();
+    } else {
+      state.projects = [];
+      state.activeProjectId = '';
+      await persistProjects();
+    }
+  }
+
+  // 確保 activeProjectId 有效
+  if (state.projects.length && !state.projects.some((p) => p.id === state.activeProjectId)) {
+    state.activeProjectId = state.projects[0].id;
+    await persistProjects();
   }
 }
 
@@ -70,11 +171,22 @@ function bindEvents() {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
+  // 頂部標案切換抬頭
+  $('projectSwitcher').addEventListener('change', async () => {
+    const pickedId = $('projectSwitcher').value;
+    if (pickedId && pickedId !== state.activeProjectId) {
+      await switchActiveProject(pickedId);
+    }
+  });
+  $('btnQuickAddProject').addEventListener('click', () => {
+    switchTab('settings');
+    $('cfgPairInput').focus();
+    showCfgAlert('ok', '💡 請掃描新標案 QR Code、貼上新標案配對連結，或點「＋手動新增」來加入新標案（不會覆蓋原有標案）。');
+  });
+
   $('fItemSelect').addEventListener('change', () => {
     const picked = $('fItemSelect').value;
-    if (picked) {
-      selectItemName(picked);
-    }
+    if (picked) selectItemName(picked);
   });
   $('fItem').addEventListener('input', () => {
     const val = $('fItem').value.trim();
@@ -112,21 +224,45 @@ function bindEvents() {
   $('btnSaveAndSync').addEventListener('click', async () => {
     await handleSaveRecord(true);
   });
-  $('btnResetForm').addEventListener('click', resetForm);
+  $('btnResetForm').addEventListener('click', () => resetForm(false));
 
   $('btnSyncAll').addEventListener('click', handleSyncOutbox);
-  $('btnClearHistory').addEventListener('click', async () => {
-    if (!confirm('確定要清除本機已同步留底紀錄嗎？（不影響雲端試算表資料）')) return;
-    await LocalDB.clearHistory();
-    state.history = [];
+  $('btnClearHistory').addEventListener('click', () => {
+    if (!getActiveHistory().length) {
+      showToast('目前標案尚無留底紀錄');
+      return;
+    }
+    $('clearHistoryConfirm').classList.remove('hidden');
+  });
+  $('btnCancelClearHistory').addEventListener('click', () => {
+    $('clearHistoryConfirm').classList.add('hidden');
+  });
+  $('btnConfirmClearHistory').addEventListener('click', async () => {
+    const proj = getActiveProject();
+    if (proj) {
+      await LocalDB.deleteHistoryByProject(proj.id);
+      state.history = await LocalDB.getAllHistory();
+    }
+    $('clearHistoryConfirm').classList.add('hidden');
     renderQueueAndHistory();
-    showToast('已清除本機留底紀錄');
+    showToast('已清除目前標案的本機留底紀錄');
   });
 
+  $('btnNewManualProject').addEventListener('click', startNewManualProjectMode);
   $('btnApplyPair').addEventListener('click', handleManualPastePair);
   $('btnSaveCfg').addEventListener('click', handleSaveSettings);
   $('btnSyncMaster').addEventListener('click', () => handleSyncMaster(false));
   $('btnExportPair').addEventListener('click', handleExportPairCode);
+}
+
+function renderAll() {
+  renderProjectSwitcher();
+  syncSettingsFormFromActive();
+  renderProjectList();
+  renderMasterSelectors();
+  renderQueueAndHistory();
+  renderDiagnostics();
+  recalcPreview();
 }
 
 function switchTab(tabName) {
@@ -135,7 +271,10 @@ function switchTab(tabName) {
   $(`view-${tabName}`).classList.add('active');
   document.querySelector(`.tab-btn[data-tab="${tabName}"]`).classList.add('active');
   if (tabName === 'queue') renderQueueAndHistory();
-  if (tabName === 'settings') renderDiagnostics();
+  if (tabName === 'settings') {
+    renderProjectList();
+    renderDiagnostics();
+  }
 }
 
 function updateOnlineStatus() {
@@ -158,14 +297,288 @@ function showToast(msg) {
 }
 
 // ============================================================================
+// 多標案切換、新增、改名與安全結案移除
+// ============================================================================
+
+async function switchActiveProject(projectId) {
+  const found = state.projects.find((p) => p.id === projectId);
+  if (!found) return;
+  state.activeProjectId = found.id;
+  state.ui.renamingProjectId = '';
+  state.ui.removingProjectId = '';
+  state.ui.deletingOutboxUuid = '';
+  $('cfgEditingMode').value = 'active';
+  await persistProjects();
+  resetForm(false);
+  renderAll();
+  showToast(`📁 已切換至標案：${found.name}`);
+}
+
+function renderProjectSwitcher() {
+  const sel = $('projectSwitcher');
+  sel.innerHTML = '';
+  if (!state.projects.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '— 尚未綁定任何標案（請點右側新增）—';
+    sel.appendChild(opt);
+    return;
+  }
+  for (const p of state.projects) {
+    const pendingCnt = state.outbox.filter((r) => r.projectId === p.id).length;
+    const opt = document.createElement('option');
+    opt.value = p.id;
+    opt.textContent = pendingCnt > 0 ? `${p.name}（待傳 ${pendingCnt} 筆）` : p.name;
+    sel.appendChild(opt);
+  }
+  sel.value = state.activeProjectId;
+}
+
+function syncSettingsFormFromActive() {
+  const mode = $('cfgEditingMode').value;
+  if (mode === 'new') return;
+  const proj = getActiveProject();
+  $('cfgFormTitle').textContent = proj
+    ? `🔐 目前標案設定：${proj.name}`
+    : '🔐 新增第 1 個標案連線設定';
+  $('cfgProjectName').value = proj ? (proj.name || '') : '';
+  $('cfgUrl').value = proj ? (proj.apiUrl || '') : '';
+  $('cfgSecret').value = proj ? (proj.apiSecret || '') : '';
+}
+
+function startNewManualProjectMode() {
+  $('cfgEditingMode').value = 'new';
+  $('cfgFormTitle').textContent = '➕ 手動新增標案連線設定';
+  $('cfgProjectName').value = '';
+  $('cfgUrl').value = '';
+  $('cfgSecret').value = '';
+  $('cfgProjectName').focus();
+  showCfgAlert('ok', '已切換為「新增標案模式」，填完新標案名稱、網址與密鑰後按「💾 儲存此標案連線設定」即會新增為一筆獨立標案。');
+}
+
+async function upsertProject({ apiUrl, apiSecret, name, isCustomName = false }) {
+  const normUrl = normalizeUrl(apiUrl);
+  let existing = state.projects.find((p) => normalizeUrl(p.apiUrl) === normUrl);
+
+  if (existing) {
+    existing.apiUrl = String(apiUrl).trim();
+    existing.apiSecret = String(apiSecret).trim();
+    if (name && (isCustomName || !existing.customName)) {
+      existing.name = String(name).trim().slice(0, 40);
+      if (isCustomName) existing.customName = true;
+    }
+    state.activeProjectId = existing.id;
+    $('cfgEditingMode').value = 'active';
+    await persistProjects();
+    return { project: existing, isNew: false };
+  }
+
+  const nextIndex = state.projects.length + 1;
+  const proj = {
+    id: deriveProjectId(apiUrl),
+    name: String(name || '').trim().slice(0, 40) || `工程標案 #${nextIndex}`,
+    customName: Boolean(isCustomName && String(name || '').trim()),
+    apiUrl: String(apiUrl).trim(),
+    apiSecret: String(apiSecret).trim(),
+    master: { sites: [], items: [], syncedAt: null },
+    createdAt: Date.now()
+  };
+  // 確保 id 不碰撞
+  while (state.projects.some((p) => p.id === proj.id)) {
+    proj.id = 'proj_' + generateUUID().slice(0, 12);
+  }
+  state.projects.push(proj);
+  state.activeProjectId = proj.id;
+  $('cfgEditingMode').value = 'active';
+  await persistProjects();
+  return { project: proj, isNew: true };
+}
+
+function renderProjectList() {
+  const countEl = $('projectCountLabel');
+  const listEl = $('projectList');
+  countEl.textContent = String(state.projects.length);
+
+  if (!state.projects.length) {
+    listEl.innerHTML = '<div class="helper-text" style="text-align:center;padding:12px 0;">尚未綁定任何標案，請掃描電腦試算表 QR Code 或貼上配對連結。</div>';
+    return;
+  }
+
+  listEl.innerHTML = state.projects.map((p) => {
+    const isActive = p.id === state.activeProjectId;
+    const pendingCnt = state.outbox.filter((r) => r.projectId === p.id).length;
+    const siteCnt = (p.master && p.master.sites) ? p.master.sites.length : 0;
+    const itemCnt = (p.master && p.master.items) ? p.master.items.length : 0;
+    const syncedText = (p.master && p.master.syncedAt)
+      ? new Date(p.master.syncedAt).toLocaleString('zh-TW')
+      : '尚未同步';
+    const isRenaming = state.ui.renamingProjectId === p.id;
+    const isRemoving = state.ui.removingProjectId === p.id;
+
+    let subPanel = '';
+    if (isRenaming) {
+      subPanel = `
+        <div class="inline-panel">
+          <label for="renameInput_${escapeHtml(p.id)}" style="margin-bottom:4px;">輸入新的標案簡稱（例：花蓮A案、坪林護岸）</label>
+          <input type="text" id="renameInput_${escapeHtml(p.id)}" value="${escapeHtml(p.name)}" maxlength="40" />
+          <div class="inline-panel-actions">
+            <button type="button" class="btn btn-primary btn-sm" data-save-rename="${escapeHtml(p.id)}">💾 儲存名稱</button>
+            <button type="button" class="btn btn-outline btn-sm" data-cancel-panel="1">取消</button>
+          </div>
+        </div>
+      `;
+    } else if (isRemoving) {
+      if (pendingCnt > 0) {
+        subPanel = `
+          <div class="inline-panel danger">
+            <div style="font-size:13px;font-weight:700;color:#991b1b;line-height:1.5;">
+              🚨 警告：「${escapeHtml(p.name)}」尚有 <strong>${pendingCnt} 筆</strong>離線紀錄尚未上傳至雲端！<br/>
+              建議先切換回此標案完成上傳後再結案移除（移除本機設定不會影響雲端已存資料）。
+            </div>
+            <div class="inline-panel-actions">
+              <button type="button" class="btn btn-success btn-sm" data-goto-queue="${escapeHtml(p.id)}">📤 先去上傳待傳紀錄</button>
+              <button type="button" class="btn btn-danger" data-confirm-remove="${escapeHtml(p.id)}">⚠️ 仍要強制移除（捨棄這 ${pendingCnt} 筆）</button>
+              <button type="button" class="btn btn-outline btn-sm" data-cancel-panel="1">取消</button>
+            </div>
+          </div>
+        `;
+      } else {
+        subPanel = `
+          <div class="inline-panel danger">
+            <div style="font-size:13px;font-weight:700;color:#991b1b;line-height:1.5;">
+              確定將已結案的「${escapeHtml(p.name)}」從本手機移除嗎？<br/>
+              （僅清除此手機的連線密鑰與離線快取，<strong>雲端 Google 試算表的歷史帳目完整保留不受影響</strong>）
+            </div>
+            <div class="inline-panel-actions">
+              <button type="button" class="btn btn-danger" data-confirm-remove="${escapeHtml(p.id)}">🗑️ 確定結案移除</button>
+              <button type="button" class="btn btn-outline btn-sm" data-cancel-panel="1">取消</button>
+            </div>
+          </div>
+        `;
+      }
+    }
+
+    return `
+      <div class="project-card ${isActive ? 'active' : ''}">
+        <div class="project-card-head">
+          <div class="project-card-name">${escapeHtml(p.name)}</div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            ${isActive ? '<span class="badge badge-ok">✅ 使用中</span>' : ''}
+            ${pendingCnt > 0 ? `<span class="badge badge-err">待傳 ${pendingCnt} 筆</span>` : ''}
+          </div>
+        </div>
+        <div class="project-card-meta">
+          工區：${siteCnt} 個 ｜ 成本庫：${itemCnt} 筆 ｜ 最後同步：${escapeHtml(syncedText)}
+        </div>
+        <div class="project-card-actions">
+          ${!isActive ? `<button type="button" class="btn btn-primary btn-sm" data-switch-proj="${escapeHtml(p.id)}">切換使用</button>` : ''}
+          <button type="button" class="btn btn-outline btn-sm" data-rename-proj="${escapeHtml(p.id)}">✏️ 改名</button>
+          <button type="button" class="btn btn-danger" data-remove-proj="${escapeHtml(p.id)}">🗑️ 結案移除</button>
+        </div>
+        ${subPanel}
+      </div>
+    `;
+  }).join('');
+
+  listEl.querySelectorAll('[data-switch-proj]').forEach((b) => {
+    b.addEventListener('click', () => switchActiveProject(b.dataset.switchProj));
+  });
+  listEl.querySelectorAll('[data-rename-proj]').forEach((b) => {
+    b.addEventListener('click', () => {
+      state.ui.renamingProjectId = b.dataset.renameProj;
+      state.ui.removingProjectId = '';
+      renderProjectList();
+    });
+  });
+  listEl.querySelectorAll('[data-remove-proj]').forEach((b) => {
+    b.addEventListener('click', () => {
+      state.ui.removingProjectId = b.dataset.removeProj;
+      state.ui.renamingProjectId = '';
+      renderProjectList();
+    });
+  });
+  listEl.querySelectorAll('[data-cancel-panel]').forEach((b) => {
+    b.addEventListener('click', () => {
+      state.ui.renamingProjectId = '';
+      state.ui.removingProjectId = '';
+      renderProjectList();
+    });
+  });
+  listEl.querySelectorAll('[data-save-rename]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const id = b.dataset.saveRename;
+      const input = $(`renameInput_${id}`);
+      const newName = String(input ? input.value : '').trim().slice(0, 40);
+      if (!newName) {
+        showCfgAlert('warn', '標案名稱不可為空白。');
+        return;
+      }
+      const proj = state.projects.find((p) => p.id === id);
+      if (proj) {
+        proj.name = newName;
+        proj.customName = true;
+        await persistProjects();
+      }
+      state.ui.renamingProjectId = '';
+      renderAll();
+      showToast(`✅ 已更名為：${newName}`);
+    });
+  });
+  listEl.querySelectorAll('[data-goto-queue]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await switchActiveProject(b.dataset.gotoQueue);
+      switchTab('queue');
+    });
+  });
+  listEl.querySelectorAll('[data-confirm-remove]').forEach((b) => {
+    b.addEventListener('click', () => handleConfirmRemoveProject(b.dataset.confirmRemove));
+  });
+}
+
+async function handleConfirmRemoveProject(projectId) {
+  const proj = state.projects.find((p) => p.id === projectId);
+  if (!proj) return;
+  const removedName = proj.name;
+
+  await LocalDB.deleteOutboxByProject(projectId);
+  await LocalDB.deleteHistoryByProject(projectId);
+  state.projects = state.projects.filter((p) => p.id !== projectId);
+  state.outbox = await LocalDB.getAllOutbox();
+  state.history = await LocalDB.getAllHistory();
+
+  if (state.activeProjectId === projectId) {
+    state.activeProjectId = state.projects[0] ? state.projects[0].id : '';
+  }
+  state.ui.removingProjectId = '';
+  state.ui.renamingProjectId = '';
+  $('cfgEditingMode').value = 'active';
+  await persistProjects();
+  resetForm(false);
+  renderAll();
+  showCfgAlert('ok', `🗑️ 已從本手機結案移除「${removedName}」（雲端 Google 試算表資料完全保留未動）。`);
+  showToast(`已移除標案：${removedName}`);
+}
+
+// ============================================================================
 // 主檔三層連動下拉（工項 → 單位 → 廠商比價 → 參考單價）
 // ============================================================================
 
 function renderMasterSelectors() {
-  const sites = state.master.sites || [];
-  const items = state.master.items || [];
+  const proj = getActiveProject();
+  const master = getActiveMaster();
+  const sites = master.sites || [];
+  const items = master.items || [];
 
-  $('masterWarning').classList.toggle('hidden', sites.length > 0 && items.length > 0);
+  const warnEl = $('masterWarning');
+  if (!proj) {
+    warnEl.textContent = '尚未綁定任何標案，請先至「⚙️ 設定同步」掃描標案 QR Code 或貼上配對連結。';
+    warnEl.classList.remove('hidden');
+  } else if (!sites.length || !items.length) {
+    warnEl.textContent = `目前標案「${proj.name}」尚未同步成本資料庫與工區清單，請先至「⚙️ 設定同步」執行同步（同步後即可離線使用）。`;
+    warnEl.classList.remove('hidden');
+  } else {
+    warnEl.classList.add('hidden');
+  }
 
   const siteSel = $('fSite');
   const prevSite = siteSel.value;
@@ -182,7 +595,6 @@ function renderMasterSelectors() {
     siteSel.value = sites[0].siteName;
   }
 
-  // 去重工項填入原生 <select>（iOS Safari / iOS Chrome / Android 皆 100% 支援原生滾輪選單）
   const uniqueItems = [...new Set(items.map((x) => x.item).filter(Boolean))];
   const itemSel = $('fItemSelect');
   const prevItem = $('fItem').value.trim();
@@ -201,7 +613,7 @@ function renderMasterSelectors() {
     itemSel.value = prevItem;
   }
   $('itemQuickHint').textContent = uniqueItems.length
-    ? `本機已快取 ${uniqueItems.length} 種主檔工項（離線可下拉或關鍵字搜尋）`
+    ? `本機已快取「${proj ? proj.name : ''}」共 ${uniqueItems.length} 種主檔工項（離線可用）`
     : '尚未同步主檔，請先至「⚙️ 設定同步」同步成本資料庫';
 
   renderUnitChips();
@@ -212,7 +624,6 @@ function selectItemName(name) {
   $('fItem').value = name;
   $('fItemSelect').value = name;
   $('itemSuggestList').classList.add('hidden');
-  // 切換工項時清空舊單位與舊廠商，避免殘留前一個工項的單位
   $('fUnit').value = '';
   $('fVendor').value = '';
   renderUnitChips();
@@ -227,7 +638,7 @@ function renderItemSuggestions(keyword) {
     box.classList.add('hidden');
     return;
   }
-  const items = state.master.items || [];
+  const items = getActiveMaster().items || [];
   const uniqueItems = [...new Set(items.map((x) => x.item).filter(Boolean))];
   const hits = uniqueItems.filter((name) => name.toLowerCase().includes(kw)).slice(0, 12);
   if (!hits.length || (hits.length === 1 && hits[0].toLowerCase() === kw)) {
@@ -254,11 +665,10 @@ function renderUnitChips() {
   box.innerHTML = '';
   if (!itemVal) return;
 
-  const matched = (state.master.items || []).filter((x) => x.item === itemVal);
+  const matched = (getActiveMaster().items || []).filter((x) => x.item === itemVal);
   const units = [...new Set(matched.map((x) => x.unit).filter(Boolean))];
   if (!units.length) return;
 
-  // 若此工項只有單一單位且目前欄位空白，自動帶入減少點擊
   if (units.length === 1 && !$('fUnit').value.trim()) {
     $('fUnit').value = units[0];
   }
@@ -285,7 +695,7 @@ function renderVendorChips() {
   box.innerHTML = '';
   if (!itemVal) return;
 
-  let matched = (state.master.items || []).filter((x) => x.item === itemVal);
+  let matched = (getActiveMaster().items || []).filter((x) => x.item === itemVal);
   if (unitVal) {
     const byUnit = matched.filter((x) => x.unit === unitVal);
     if (byUnit.length) matched = byUnit;
@@ -313,7 +723,7 @@ function autoFillReferencePrice(overwriteActualPrice) {
   const itemVal = $('fItem').value.trim();
   const unitVal = $('fUnit').value.trim();
   const vendorVal = $('fVendor').value.trim();
-  const items = state.master.items || [];
+  const items = getActiveMaster().items || [];
 
   let found = null;
   if (itemVal && unitVal && vendorVal) {
@@ -328,9 +738,7 @@ function autoFillReferencePrice(overwriteActualPrice) {
 
   if (found && found.price !== null && found.price !== undefined) {
     $('refPriceDisplay').textContent = `$${Number(found.price).toLocaleString()}`;
-    if (overwriteActualPrice) {
-      $('fPrice').value = found.price;
-    }
+    if (overwriteActualPrice) $('fPrice').value = found.price;
   } else {
     $('refPriceDisplay').textContent = '無基準價（請手填）';
   }
@@ -351,13 +759,16 @@ function recalcPreview() {
 }
 
 // ============================================================================
-// 儲存本機與安全上傳
+// 儲存本機與安全上傳（嚴格綁定目前標案 projectId）
 // ============================================================================
 
 function collectFormRecord() {
+  const proj = getActiveProject();
   const existingUuid = $('editUuid').value.trim();
   return {
     uuid: existingUuid || generateUUID(),
+    projectId: proj ? proj.id : '',
+    projectName: proj ? proj.name : '',
     siteName: $('fSite').value.trim(),
     date: $('fDate').value.trim(),
     vendor: $('fVendor').value.trim(),
@@ -372,11 +783,19 @@ function collectFormRecord() {
 }
 
 async function handleSaveRecord(andSyncNow) {
+  const proj = getActiveProject();
+  const errBox = $('formErrorBox');
+  if (!proj) {
+    errBox.innerHTML = '⚠️ 尚未綁定任何標案，請先至「⚙️ 設定同步」完成標案配對！';
+    errBox.classList.remove('hidden');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    return;
+  }
+
   const rec = collectFormRecord();
-  const allowedSites = (state.master.sites || []).map((s) => s.siteName);
+  const allowedSites = (getActiveMaster().sites || []).map((s) => s.siteName);
   const check = validateRecord(rec, allowedSites);
 
-  const errBox = $('formErrorBox');
   if (!check.ok) {
     errBox.innerHTML = '⚠️ 檢查未通過，已阻止存入／傳送：<ul>' +
       check.errors.map((e) => `<li>${escapeHtml(e)}</li>`).join('') + '</ul>';
@@ -388,19 +807,21 @@ async function handleSaveRecord(andSyncNow) {
 
   await LocalDB.putOutbox(rec);
   state.outbox = await LocalDB.getAllOutbox();
+  renderProjectSwitcher();
+  renderProjectList();
   renderQueueAndHistory();
   resetForm(true);
 
   if (andSyncNow) {
     if (!navigator.onLine) {
-      showToast('🟠 目前無網路，已安全存入本機待傳佇列');
+      showToast(`🟠 目前無網路，已安全存入【${proj.name}】待傳佇列`);
       switchTab('queue');
       return;
     }
     switchTab('queue');
     await handleSyncOutbox();
   } else {
-    showToast('✅ 已通過檢查並存入本機待傳佇列');
+    showToast(`✅ 已存入【${proj.name}】待傳佇列`);
   }
 }
 
@@ -422,7 +843,7 @@ function resetForm(keepSiteAndDate = false) {
 }
 
 function loadRecordForEdit(uuid) {
-  const rec = state.outbox.find((r) => r.uuid === uuid);
+  const rec = getActiveOutbox().find((r) => r.uuid === uuid);
   if (!rec) return;
   $('editUuid').value = rec.uuid;
   $('formHeading').textContent = '✏️ 編輯本機待傳紀錄';
@@ -445,25 +866,47 @@ function loadRecordForEdit(uuid) {
 }
 
 // ============================================================================
-// 待傳佇列渲染 ＋ 傳送前全批安全防錯閘門 ＋ 加密同步
+// 待傳佇列渲染（依目前標案隔離顯示 ＋ 其他標案提醒 ＋ 頁內刪除確認）
 // ============================================================================
 
 function renderQueueAndHistory() {
-  const count = state.outbox.length;
-  $('outboxCountLabel').textContent = String(count);
-  const badge = $('tabOutboxBadge');
-  badge.textContent = String(count);
-  badge.classList.toggle('hidden', count === 0);
-  $('btnSyncAll').disabled = count === 0;
+  const proj = getActiveProject();
+  const activeOutbox = getActiveOutbox();
+  const activeHistory = getActiveHistory();
+  const totalOutboxCount = state.outbox.length;
 
-  const allowedSites = (state.master.sites || []).map((s) => s.siteName);
-  const outEl = $('outboxList');
-  if (!count) {
-    outEl.innerHTML = '<div class="helper-text" style="text-align:center;padding:16px 0;">目前沒有待傳紀錄，所有資料均已同步！</div>';
+  $('queueProjectName').textContent = proj ? `【${proj.name}】` : '本標案';
+  $('outboxCountLabel').textContent = String(activeOutbox.length);
+
+  // 底部導覽徽章顯示「所有標案」待傳總數，避免忘記其他標案有未傳紀錄
+  const badge = $('tabOutboxBadge');
+  badge.textContent = String(totalOutboxCount);
+  badge.classList.toggle('hidden', totalOutboxCount === 0);
+  $('btnSyncAll').disabled = activeOutbox.length === 0;
+
+  // 若其他標案尚有未上傳紀錄，顯示提醒條
+  const otherBox = $('otherProjectsQueueNotice');
+  const otherSummary = state.projects
+    .filter((p) => !proj || p.id !== proj.id)
+    .map((p) => ({ proj: p, cnt: state.outbox.filter((r) => r.projectId === p.id).length }))
+    .filter((x) => x.cnt > 0);
+  if (otherSummary.length) {
+    const desc = otherSummary.map((x) => `${escapeHtml(x.proj.name)}（${x.cnt} 筆）`).join('、');
+    otherBox.innerHTML = `📌 提醒：其他標案尚有未上傳紀錄：<strong>${desc}</strong>，請點最上方「📁 標案」切換過去上傳。`;
+    otherBox.classList.remove('hidden');
   } else {
-    outEl.innerHTML = state.outbox.map((rec) => {
+    otherBox.classList.add('hidden');
+  }
+
+  const allowedSites = (getActiveMaster().sites || []).map((s) => s.siteName);
+  const outEl = $('outboxList');
+  if (!activeOutbox.length) {
+    outEl.innerHTML = '<div class="helper-text" style="text-align:center;padding:16px 0;">目前標案沒有待傳紀錄，所有資料均已同步！</div>';
+  } else {
+    outEl.innerHTML = activeOutbox.map((rec) => {
       const check = validateRecord(rec, allowedSites);
       const sub = Math.round(Number(rec.qty || 0) * Number(rec.actualPrice || 0));
+      const isConfirmDel = state.ui.deletingOutboxUuid === rec.uuid;
       return `
         <div class="rec-item ${check.ok ? '' : 'invalid'}">
           <div class="rec-head">
@@ -479,10 +922,20 @@ function renderQueueAndHistory() {
           </div>
           ${rec.note ? `<div class="helper-text">備註：${escapeHtml(rec.note)}</div>` : ''}
           ${!check.ok ? `<div class="alert alert-err" style="margin:8px 0 0;padding:8px;">${escapeHtml(check.errors.join('；'))}</div>` : ''}
-          <div class="rec-actions">
-            <button type="button" class="btn btn-outline btn-sm" data-edit="${escapeHtml(rec.uuid)}">編輯</button>
-            <button type="button" class="btn btn-danger" data-del="${escapeHtml(rec.uuid)}">刪除</button>
-          </div>
+          ${isConfirmDel ? `
+            <div class="inline-panel danger">
+              <div style="font-size:13px;font-weight:700;color:#991b1b;">確定刪除這筆待傳紀錄？（尚未上傳至試算表）</div>
+              <div class="inline-panel-actions">
+                <button type="button" class="btn btn-danger" data-confirm-del="${escapeHtml(rec.uuid)}">確定刪除</button>
+                <button type="button" class="btn btn-outline btn-sm" data-cancel-del="1">取消</button>
+              </div>
+            </div>
+          ` : `
+            <div class="rec-actions">
+              <button type="button" class="btn btn-outline btn-sm" data-edit="${escapeHtml(rec.uuid)}">編輯</button>
+              <button type="button" class="btn btn-danger" data-del="${escapeHtml(rec.uuid)}">刪除</button>
+            </div>
+          `}
         </div>
       `;
     }).join('');
@@ -491,20 +944,34 @@ function renderQueueAndHistory() {
       b.addEventListener('click', () => loadRecordForEdit(b.dataset.edit));
     });
     outEl.querySelectorAll('[data-del]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.ui.deletingOutboxUuid = b.dataset.del;
+        renderQueueAndHistory();
+      });
+    });
+    outEl.querySelectorAll('[data-cancel-del]').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.ui.deletingOutboxUuid = '';
+        renderQueueAndHistory();
+      });
+    });
+    outEl.querySelectorAll('[data-confirm-del]').forEach((b) => {
       b.addEventListener('click', async () => {
-        if (!confirm('確定刪除此筆待傳紀錄？')) return;
-        await LocalDB.deleteOutbox(b.dataset.del);
+        await LocalDB.deleteOutbox(b.dataset.confirmDel);
+        state.ui.deletingOutboxUuid = '';
         state.outbox = await LocalDB.getAllOutbox();
+        renderProjectSwitcher();
+        renderProjectList();
         renderQueueAndHistory();
       });
     });
   }
 
   const histEl = $('historyList');
-  if (!state.history.length) {
-    histEl.innerHTML = '<div class="helper-text" style="text-align:center;padding:12px 0;">尚無已同步紀錄</div>';
+  if (!activeHistory.length) {
+    histEl.innerHTML = '<div class="helper-text" style="text-align:center;padding:12px 0;">目前標案尚無已同步紀錄</div>';
   } else {
-    histEl.innerHTML = state.history.slice(0, 30).map((rec) => {
+    histEl.innerHTML = activeHistory.slice(0, 30).map((rec) => {
       const sub = Math.round(Number(rec.qty || 0) * Number(rec.actualPrice || 0));
       const target = rec.syncMeta && rec.syncMeta.sheetName ? `${rec.syncMeta.sheetName} 第${rec.syncMeta.row || '?'}列` : '已寫入';
       return `
@@ -529,25 +996,26 @@ async function handleSyncOutbox() {
   const alertBox = $('syncAlertBox');
   alertBox.classList.add('hidden');
 
-  if (!state.outbox.length) return;
+  const proj = getActiveProject();
+  const activeOutbox = getActiveOutbox();
+  if (!proj || !activeOutbox.length) return;
   if (!navigator.onLine) {
     showSyncAlert('warn', '🟠 目前處於離線狀態，待恢復網路後再點擊上傳。');
     return;
   }
 
-  const cfgCheck = validateApiSettings(state.settings.apiUrl, state.settings.apiSecret);
+  const cfgCheck = validateApiSettings(proj.apiUrl, proj.apiSecret);
   if (!cfgCheck.ok) {
     showSyncAlert('err', '❌ 連線設定未完成：' + cfgCheck.errors.join('；'));
     return;
   }
 
-  // 傳送前嚴格檢查：所有待傳紀錄必須 100% 通過才放行
-  const allowedSites = (state.master.sites || []).map((s) => s.siteName);
+  const allowedSites = (getActiveMaster().sites || []).map((s) => s.siteName);
   const invalidList = [];
-  for (let i = 0; i < state.outbox.length; i++) {
-    const check = validateRecord(state.outbox[i], allowedSites);
+  for (let i = 0; i < activeOutbox.length; i++) {
+    const check = validateRecord(activeOutbox[i], allowedSites);
     if (!check.ok) {
-      invalidList.push(`第 ${i + 1} 筆（${state.outbox[i].item || '未填工項'}）：${check.errors.join('、')}`);
+      invalidList.push(`第 ${i + 1} 筆（${activeOutbox[i].item || '未填工項'}）：${check.errors.join('、')}`);
     }
   }
   if (invalidList.length) {
@@ -560,14 +1028,14 @@ async function handleSyncOutbox() {
   btn.textContent = '🔒 正在驗證簽章並安全上傳…';
 
   try {
-    const res = await postSigned('submit_records', { records: state.outbox });
+    const res = await postSignedForProject(proj, 'submit_records', { records: activeOutbox });
     if (!res.ok) {
       showSyncAlert('err', '❌ 雲端安全驗證拒收：' + escapeHtml(res.error || '未知錯誤'));
       return;
     }
     const resultMap = new Map((res.results || []).map((r) => [r.uuid, r]));
     let writtenCount = 0;
-    for (const rec of [...state.outbox]) {
+    for (const rec of [...activeOutbox]) {
       const meta = resultMap.get(rec.uuid);
       if (meta && (meta.status === 'written' || meta.status === 'duplicate_ignored')) {
         await LocalDB.moveOutboxToHistory(rec, meta);
@@ -576,14 +1044,16 @@ async function handleSyncOutbox() {
     }
     state.outbox = await LocalDB.getAllOutbox();
     state.history = await LocalDB.getAllHistory();
+    renderProjectSwitcher();
+    renderProjectList();
     renderQueueAndHistory();
-    showSyncAlert('ok', `✅ 已安全寫入 ${writtenCount} 筆至對應工區分頁（02 APP 鎖定保護）！`);
-    showToast(`✅ 成功同步 ${writtenCount} 筆紀錄`);
+    showSyncAlert('ok', `✅ 已安全寫入 ${writtenCount} 筆至【${escapeHtml(proj.name)}】對應分頁（02 APP 鎖定保護）！`);
+    showToast(`✅ 成功同步 ${writtenCount} 筆至【${proj.name}】`);
   } catch (err) {
     showSyncAlert('err', '❌ 上傳失敗（資料仍安全保留於手機本機）：' + escapeHtml(err.message || String(err)));
   } finally {
-    btn.disabled = state.outbox.length === 0;
-    btn.textContent = '🛡️ 全部檢查無誤並安全上傳至試算表';
+    btn.disabled = getActiveOutbox().length === 0;
+    btn.textContent = '🛡️ 全部檢查無誤並安全上傳至目前標案試算表';
   }
 }
 
@@ -595,11 +1065,7 @@ function showSyncAlert(type, htmlMsg) {
 }
 
 // ============================================================================
-// 設定儲存與主檔同步
-// ============================================================================
-
-// ============================================================================
-// QR Code / #pair 零外洩自動配對（Hash 片段不會送至 GitHub 伺服器，讀完立即清除）
+// QR Code / #pair 零外洩自動配對（支援多標案新增／更新，含標案名稱 n）
 // ============================================================================
 
 function decodePairingToken(rawInput) {
@@ -617,12 +1083,14 @@ function decodePairingToken(rawInput) {
     ? String(obj.u).trim()
     : (obj.d ? `https://script.google.com/macros/s/${String(obj.d).trim()}/exec` : '');
   const apiSecret = String(obj.s || '').trim();
-  return { apiUrl, apiSecret };
+  const name = obj.n ? String(obj.n).trim() : '';
+  return { apiUrl, apiSecret, name };
 }
 
-function encodePairingToken(apiUrl, apiSecret) {
+function encodePairingToken(apiUrl, apiSecret, name = '') {
   const m = String(apiUrl || '').match(/\/macros\/s\/([a-zA-Z0-9_\-]+)\/exec$/);
   const payload = m ? { d: m[1], s: apiSecret } : { u: apiUrl, s: apiSecret };
+  if (name) payload.n = String(name).trim().slice(0, 40);
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
   let bin = '';
   for (const b of bytes) bin += String.fromCharCode(b);
@@ -631,40 +1099,37 @@ function encodePairingToken(apiUrl, apiSecret) {
 }
 
 async function handleExportPairCode() {
-  const apiUrl = $('cfgUrl').value.trim() || state.settings.apiUrl;
-  const apiSecret = $('cfgSecret').value.trim() || state.settings.apiSecret;
+  const proj = getActiveProject();
+  const apiUrl = $('cfgUrl').value.trim() || (proj ? proj.apiUrl : '');
+  const apiSecret = $('cfgSecret').value.trim() || (proj ? proj.apiSecret : '');
+  const name = $('cfgProjectName').value.trim() || (proj ? proj.name : '');
   const check = validateApiSettings(apiUrl, apiSecret);
   if (!check.ok) {
     showCfgAlert('warn', '目前尚未有有效設定可複製：' + check.errors.join('；'));
     return;
   }
-  const link = encodePairingToken(apiUrl, apiSecret);
+  const link = encodePairingToken(apiUrl, apiSecret, name);
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(link);
-      showCfgAlert('ok', '✅ 已複製完整配對連結！現在可直接切到 iPhone 桌面「工程記帳」App → 設定同步 → 貼進最上方框框即可。');
+      showCfgAlert('ok', `✅ 已複製「${name || '目前標案'}」的配對連結！切到桌面 App → 設定同步 → 貼進配對框即可。`);
       showToast('✅ 已複製配對連結');
       return;
     }
   } catch (_) {}
-  // 若系統剪貼簿權限受限，直接填入上方框框並選取方便手動複製
   $('cfgPairInput').value = link;
   $('cfgPairInput').focus();
   $('cfgPairInput').select();
-  showCfgAlert('ok', '已產生配對連結於最上方框框，請長按全選複製後貼到桌面 App。');
+  showCfgAlert('ok', '已產生配對連結於上方框框，請長按全選複製後貼到桌面 App。');
 }
 
 async function applyPairingToken(rawInput) {
-  const { apiUrl, apiSecret } = decodePairingToken(rawInput);
+  const { apiUrl, apiSecret, name } = decodePairingToken(rawInput);
   const check = validateApiSettings(apiUrl, apiSecret);
   if (!check.ok) {
     throw new Error(check.errors.join('；'));
   }
-  state.settings = { apiUrl, apiSecret };
-  await LocalDB.setKV('settings', state.settings);
-  $('cfgUrl').value = apiUrl;
-  $('cfgSecret').value = apiSecret;
-  return true;
+  return await upsertProject({ apiUrl, apiSecret, name, isCustomName: false });
 }
 
 function showCfgAlert(type, msg) {
@@ -677,14 +1142,14 @@ function showCfgAlert(type, msg) {
 async function tryAutoPairFromHash() {
   const hash = window.location.hash || '';
   if (!hash.startsWith('#pair=')) return false;
-  // 先立刻清除網址列與歷史紀錄中的密鑰片段
   try {
     history.replaceState(null, '', window.location.pathname + window.location.search);
   } catch (_) {}
   try {
-    await applyPairingToken(hash);
-    showCfgAlert('ok', '🔐 已透過 QR Code 自動帶入安全設定，正在同步主檔…');
-    showToast('🔐 已自動帶入安全設定');
+    const res = await applyPairingToken(hash);
+    const verb = res.isNew ? '已新增並切換至新標案' : '已更新標案安全設定';
+    showCfgAlert('ok', `🔐 ${verb}「${res.project.name}」，正在同步主檔…`);
+    showToast(`🔐 ${verb}：${res.project.name}`);
     return true;
   } catch (err) {
     showCfgAlert('err', '❌ QR Code 配對失敗：' + (err.message || String(err)));
@@ -699,10 +1164,11 @@ async function handleManualPastePair() {
     return;
   }
   try {
-    await applyPairingToken(input);
+    const res = await applyPairingToken(input);
     $('cfgPairInput').value = '';
-    renderDiagnostics();
-    showCfgAlert('ok', '🔐 配對連結解析成功，正在連線同步最新成本資料庫…');
+    renderAll();
+    const verb = res.isNew ? '已新增標案' : '已更新標案';
+    showCfgAlert('ok', `🔐 ${verb}「${res.project.name}」，正在連線同步最新成本資料庫…`);
     await handleSyncMaster(true);
   } catch (err) {
     showCfgAlert('err', '❌ 配對連結格式錯誤：' + (err.message || String(err)));
@@ -710,6 +1176,7 @@ async function handleManualPastePair() {
 }
 
 async function handleSaveSettings() {
+  const name = $('cfgProjectName').value.trim();
   const apiUrl = $('cfgUrl').value.trim();
   const apiSecret = $('cfgSecret').value.trim();
   const check = validateApiSettings(apiUrl, apiSecret);
@@ -717,11 +1184,30 @@ async function handleSaveSettings() {
     showCfgAlert('err', '❌ 設定檢查未通過：' + check.errors.join('；'));
     return false;
   }
-  state.settings = { apiUrl, apiSecret };
-  await LocalDB.setKV('settings', state.settings);
-  renderDiagnostics();
-  showCfgAlert('ok', '✅ 已安全儲存連線設定於本機內存。');
-  showToast('✅ 已儲存連線設定');
+
+  const mode = $('cfgEditingMode').value;
+  const active = getActiveProject();
+  if (mode === 'active' && active && normalizeUrl(active.apiUrl) === normalizeUrl(apiUrl)) {
+    active.apiUrl = apiUrl;
+    active.apiSecret = apiSecret;
+    if (name) {
+      active.name = name.slice(0, 40);
+      active.customName = true;
+    }
+    await persistProjects();
+    renderAll();
+    showCfgAlert('ok', `✅ 已儲存「${active.name}」連線設定於本機內存。`);
+    showToast('✅ 已儲存連線設定');
+    return true;
+  }
+
+  const res = await upsertProject({ apiUrl, apiSecret, name, isCustomName: Boolean(name) });
+  renderAll();
+  const msg = res.isNew
+    ? `✅ 已新增標案「${res.project.name}」並切換為使用中（原標案完整保留）！`
+    : `✅ 已更新標案「${res.project.name}」連線設定。`;
+  showCfgAlert('ok', msg);
+  showToast(res.isNew ? `✅ 已新增標案：${res.project.name}` : '✅ 已儲存連線設定');
   return true;
 }
 
@@ -734,7 +1220,12 @@ async function handleSyncMaster(skipSavePrompt = false) {
     const saved = await handleSaveSettings();
     if (!saved) return;
   }
-  const check = validateApiSettings(state.settings.apiUrl, state.settings.apiSecret);
+  const proj = getActiveProject();
+  if (!proj) {
+    showCfgAlert('err', '❌ 請先新增或配對至少一個標案。');
+    return;
+  }
+  const check = validateApiSettings(proj.apiUrl, proj.apiSecret);
   if (!check.ok) {
     showCfgAlert('err', '❌ 請先完成配對設定：' + check.errors.join('；'));
     return;
@@ -745,38 +1236,38 @@ async function handleSyncMaster(skipSavePrompt = false) {
   btn.textContent = '🔄 驗證簽章並下載主檔中…';
 
   try {
-    const res = await postSigned('sync_master', {});
+    const res = await postSignedForProject(proj, 'sync_master', {});
     if (!res.ok) {
       showCfgAlert('err', '❌ 同步失敗：' + (res.error || '未知錯誤'));
       return;
     }
-    state.master = {
+    // 若使用者未自訂簡稱，且試算表有回傳檔名，自動帶入試算表檔名作為抬頭名稱
+    if (!proj.customName && res.projectName && String(res.projectName).trim()) {
+      proj.name = String(res.projectName).trim().slice(0, 40);
+    }
+    proj.master = {
       sites: res.sites || [],
       items: res.items || [],
       syncedAt: Date.now()
     };
-    await LocalDB.setKV('master', state.master);
-    renderMasterSelectors();
-    renderDiagnostics();
-    const okMsg = `✅ 同步成功！已快取 ${state.master.sites.length} 個工區、${state.master.items.length} 筆成本資料（現在可離線使用）`;
+    await persistProjects();
+    renderAll();
+    const okMsg = `✅ 【${proj.name}】同步成功！已快取 ${proj.master.sites.length} 個工區、${proj.master.items.length} 筆成本資料（現在可離線使用）`;
     showCfgAlert('ok', okMsg);
-    showToast(okMsg);
+    showToast(`✅ 【${proj.name}】同步完成`);
   } catch (err) {
     showCfgAlert('err', '❌ 連線失敗：' + (err.message || String(err)));
   } finally {
     btn.disabled = false;
-    btn.textContent = '🔄 同步最新「成本資料庫」與工區清單';
+    btn.textContent = '🔄 同步目前標案「成本資料庫」與工區清單';
   }
 }
 
-/**
- * 使用 text/plain;charset=utf-8 發送簽章 POST（避開 Apps Script CORS preflight）
- */
-async function postSigned(action, dataObj) {
-  const signedBody = await buildSignedRequest(action, dataObj, state.settings.apiSecret);
+async function postSignedForProject(proj, action, dataObj) {
+  const signedBody = await buildSignedRequest(action, dataObj, proj.apiSecret);
   let resp;
   try {
-    resp = await fetch(state.settings.apiUrl, {
+    resp = await fetch(proj.apiUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify(signedBody),
@@ -800,21 +1291,24 @@ async function postSigned(action, dataObj) {
 }
 
 function renderDiagnostics() {
+  const proj = getActiveProject();
+  const master = getActiveMaster();
   const swSupport = 'serviceWorker' in navigator ? '✅ 支援離線快取' : '⚠️ 不支援';
   const cryptoSupport = (window.crypto && window.crypto.subtle) ? '✅ 支援 HTTPS HMAC-SHA256' : '❌ 須使用 HTTPS 開啟';
-  const syncedText = state.master.syncedAt
-    ? new Date(state.master.syncedAt).toLocaleString('zh-TW')
+  const syncedText = master.syncedAt
+    ? new Date(master.syncedAt).toLocaleString('zh-TW')
     : '尚未同步';
-  const sitesText = (state.master.sites || []).map((s) => s.siteName).join('、') || '無';
+  const sitesText = (master.sites || []).map((s) => s.siteName).join('、') || '無';
 
   $('diagInfo').innerHTML = `
-    <div>• App 程式版本：<strong>v1.3.1（iOS 獨立 App 優化版）</strong></div>
+    <div>• App 程式版本：<strong>${APP_VERSION}</strong></div>
+    <div>• 已綁定標案總數：<strong>${state.projects.length} 案</strong>（目前：${escapeHtml(proj ? proj.name : '無')}）</div>
     <div>• 離線運作引擎（Service Worker）：<strong>${swSupport}</strong></div>
     <div>• 傳輸加密簽章（WebCrypto）：<strong>${cryptoSupport}</strong></div>
-    <div>• 本機已快取工區：<strong>${escapeHtml(sitesText)}</strong></div>
-    <div>• 本機已快取成本資料：<strong>${(state.master.items || []).length} 筆</strong></div>
+    <div>• 本標案快取工區：<strong>${escapeHtml(sitesText)}</strong></div>
+    <div>• 本標案快取成本資料：<strong>${(master.items || []).length} 筆</strong></div>
     <div>• 最後同步主檔時間：<strong>${escapeHtml(syncedText)}</strong></div>
-    <div>• 本機待上傳佇列：<strong>${state.outbox.length} 筆</strong></div>
+    <div>• 待上傳佇列：<strong>本案 ${getActiveOutbox().length} 筆 / 全部 ${state.outbox.length} 筆</strong></div>
   `;
 }
 
