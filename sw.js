@@ -1,8 +1,8 @@
 /**
- * Service Worker — 離線優先快取（Android Chrome & iPhone Safari 皆適用）
- * 首次有網路開啟時將所有核心介面快取至手機本機，無網路時仍可直接開啟填單。
+ * Service Worker — v1.3.0
+ * 有網路時優先取得最新版並更新快取；無網路（飛航模式／山區工地）立刻讀取本機離線快取。
  */
-const CACHE_NAME = 'field-expense-pwa-v1.2.0';
+const CACHE_NAME = 'field-expense-pwa-v1.3.0';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -36,23 +36,22 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  // 只快取同源 GET 靜態資源；絕不快取外部 API POST 同步請求
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
+  // Network-First：有網路立即拿最新版並刷新本機快取；斷網秒讀快取確保離線可用
   event.respondWith(
-    caches.match(req).then((cached) => {
-      if (cached) return cached;
-      return fetch(req)
-        .then((res) => {
-          if (res && res.status === 200 && res.type === 'basic') {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => caches.match('./index.html'));
-    })
+    fetch(req)
+      .then((res) => {
+        if (res && res.status === 200 && res.type === 'basic') {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        }
+        return res;
+      })
+      .catch(() =>
+        caches.match(req).then((cached) => cached || caches.match('./index.html'))
+      )
   );
 });

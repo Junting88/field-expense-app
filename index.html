@@ -147,8 +147,22 @@
 
     <!-- 分頁 3：系統設定與主檔同步 -->
     <section id="view-settings" class="view">
+      <div id="cfgAlertBox" class="alert hidden"></div>
+
       <div class="card">
-        <div class="card-title">🔐 雲端試算表安全連線設定</div>
+        <div class="card-title">⚡ 一鍵快速配對（iPhone 桌面 App 推薦）</div>
+        <p class="helper-text" style="margin-top:0;margin-bottom:10px;">
+          從電腦試算表「🏗️ 工程管理 → 📱 產生手機配對 QR Code」點「複製配對連結」，直接長按貼進下方框框即可一次帶入網址與密鑰並同步！
+        </p>
+        <div class="field">
+          <label for="cfgPairInput">貼上配對連結（https://...#pair=...）</label>
+          <input type="text" id="cfgPairInput" placeholder="長按此處貼上配對連結" autocomplete="off" />
+        </div>
+        <button type="button" id="btnApplyPair" class="btn btn-success">🔓 套用配對並立即同步主檔</button>
+      </div>
+
+      <div class="card">
+        <div class="card-title">🔐 雲端試算表安全連線設定（手動檢視）</div>
         <p class="helper-text" style="margin-top:0;margin-bottom:12px;">
           設定值僅儲存於您本機手機內存（IndexedDB），絕不外傳。所有連線皆強制 HTTPS 並附加 HMAC-SHA256 防竄改簽章。
         </p>
@@ -161,7 +175,6 @@
           <input type="password" id="cfgSecret" placeholder="貼上 64 字元隨機密鑰" autocomplete="off" />
         </div>
         <div class="btn-stack">
-          <button type="button" id="btnPastePair" class="btn btn-outline">📷 貼上配對連結（快速自動帶入）</button>
           <button type="button" id="btnSaveCfg" class="btn btn-primary">💾 儲存本機連線設定</button>
           <button type="button" id="btnSyncMaster" class="btn btn-accent">🔄 同步最新「成本資料庫」與工區清單</button>
         </div>

@@ -123,7 +123,7 @@ function bindEvents() {
     showToast('已清除本機留底紀錄');
   });
 
-  $('btnPastePair').addEventListener('click', handleManualPastePair);
+  $('btnApplyPair').addEventListener('click', handleManualPastePair);
   $('btnSaveCfg').addEventListener('click', handleSaveSettings);
   $('btnSyncMaster').addEventListener('click', () => handleSyncMaster(false));
 }
@@ -631,6 +631,13 @@ async function applyPairingToken(rawInput) {
   return true;
 }
 
+function showCfgAlert(type, msg) {
+  const el = $('cfgAlertBox');
+  el.className = `alert alert-${type}`;
+  el.textContent = msg;
+  el.classList.remove('hidden');
+}
+
 async function tryAutoPairFromHash() {
   const hash = window.location.hash || '';
   if (!hash.startsWith('#pair=')) return false;
@@ -640,24 +647,29 @@ async function tryAutoPairFromHash() {
   } catch (_) {}
   try {
     await applyPairingToken(hash);
-    showToast('🔐 已透過 QR Code 自動帶入安全設定，正在同步主檔…');
+    showCfgAlert('ok', '🔐 已透過 QR Code 自動帶入安全設定，正在同步主檔…');
+    showToast('🔐 已自動帶入安全設定');
     return true;
   } catch (err) {
-    alert('QR Code 配對失敗：' + (err.message || String(err)));
+    showCfgAlert('err', '❌ QR Code 配對失敗：' + (err.message || String(err)));
     return false;
   }
 }
 
 async function handleManualPastePair() {
-  const input = prompt('請貼上從試算表「🏗️ 工程管理 → 產生手機配對 QR Code」複製的配對連結或配對碼：');
-  if (!input) return;
+  const input = $('cfgPairInput').value.trim();
+  if (!input) {
+    showCfgAlert('warn', '請先在上方框框長按「貼上」配對連結，再點選套用。');
+    return;
+  }
   try {
     await applyPairingToken(input);
+    $('cfgPairInput').value = '';
     renderDiagnostics();
-    showToast('🔐 配對成功，正在同步最新主檔…');
+    showCfgAlert('ok', '🔐 配對連結解析成功，正在連線同步最新成本資料庫…');
     await handleSyncMaster(true);
   } catch (err) {
-    alert('配對碼解析失敗：' + (err.message || String(err)));
+    showCfgAlert('err', '❌ 配對連結格式錯誤：' + (err.message || String(err)));
   }
 }
 
@@ -666,25 +678,31 @@ async function handleSaveSettings() {
   const apiSecret = $('cfgSecret').value.trim();
   const check = validateApiSettings(apiUrl, apiSecret);
   if (!check.ok) {
-    alert('設定檢查未通過：\n• ' + check.errors.join('\n• '));
-    return;
+    showCfgAlert('err', '❌ 設定檢查未通過：' + check.errors.join('；'));
+    return false;
   }
   state.settings = { apiUrl, apiSecret };
   await LocalDB.setKV('settings', state.settings);
   renderDiagnostics();
-  showToast('✅ 已安全儲存連線設定於本機');
+  showCfgAlert('ok', '✅ 已安全儲存連線設定於本機內存。');
+  showToast('✅ 已儲存連線設定');
+  return true;
 }
 
 async function handleSyncMaster(skipSavePrompt = false) {
   if (!navigator.onLine) {
-    alert('目前無網路，請於有網路時同步最新成本資料庫與工區清單。');
+    showCfgAlert('warn', '🟠 目前無網路，請於有網路時同步最新成本資料庫與工區清單。');
     return;
   }
   if (!skipSavePrompt) {
-    await handleSaveSettings();
+    const saved = await handleSaveSettings();
+    if (!saved) return;
   }
   const check = validateApiSettings(state.settings.apiUrl, state.settings.apiSecret);
-  if (!check.ok) return;
+  if (!check.ok) {
+    showCfgAlert('err', '❌ 請先完成配對設定：' + check.errors.join('；'));
+    return;
+  }
 
   const btn = $('btnSyncMaster');
   btn.disabled = true;
@@ -693,7 +711,7 @@ async function handleSyncMaster(skipSavePrompt = false) {
   try {
     const res = await postSigned('sync_master', {});
     if (!res.ok) {
-      alert('同步失敗：' + (res.error || '未知錯誤'));
+      showCfgAlert('err', '❌ 同步失敗：' + (res.error || '未知錯誤'));
       return;
     }
     state.master = {
@@ -704,9 +722,11 @@ async function handleSyncMaster(skipSavePrompt = false) {
     await LocalDB.setKV('master', state.master);
     renderMasterSelectors();
     renderDiagnostics();
-    showToast(`✅ 已同步 ${state.master.sites.length} 個工區、${state.master.items.length} 筆成本資料`);
+    const okMsg = `✅ 同步成功！已快取 ${state.master.sites.length} 個工區、${state.master.items.length} 筆成本資料（現在可離線使用）`;
+    showCfgAlert('ok', okMsg);
+    showToast(okMsg);
   } catch (err) {
-    alert('連線錯誤：' + (err.message || String(err)));
+    showCfgAlert('err', '❌ 連線失敗：' + (err.message || String(err)));
   } finally {
     btn.disabled = false;
     btn.textContent = '🔄 同步最新「成本資料庫」與工區清單';
@@ -739,6 +759,7 @@ function renderDiagnostics() {
   const sitesText = (state.master.sites || []).map((s) => s.siteName).join('、') || '無';
 
   $('diagInfo').innerHTML = `
+    <div>• App 程式版本：<strong>v1.3.0（iOS 獨立 App 優化版）</strong></div>
     <div>• 離線運作引擎（Service Worker）：<strong>${swSupport}</strong></div>
     <div>• 傳輸加密簽章（WebCrypto）：<strong>${cryptoSupport}</strong></div>
     <div>• 本機已快取工區：<strong>${escapeHtml(sitesText)}</strong></div>
