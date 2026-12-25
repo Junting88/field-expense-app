@@ -1,0 +1,20 @@
+{
+  "name": "工程現場每日記帳系統",
+  "short_name": "工程記帳",
+  "description": "支援離線本機儲存與加密驗證上傳的跨平台工程每日開銷記帳 App",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f1f5f9",
+  "theme_color": "#1e3a5f",
+  "lang": "zh-Hant-TW",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

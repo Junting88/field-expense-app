@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#1e3a5f" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="工程記帳" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <title>工程現場每日記帳系統（離線版）</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <h1>🏗️ 工程現場每日記帳</h1>
+    <span id="netStatus" class="net-pill">檢查網路…</span>
+  </header>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <main>
+    <!-- 分頁 1：現場記帳 -->
+    <section id="view-entry" class="view active">
+      <div id="masterWarning" class="alert alert-warn hidden">
+        尚未同步「成本資料庫」與工區清單，請先至「⚙️ 設定」完成首次同步（同步後即可離線使用）。
+      </div>
+
+      <div id="formErrorBox" class="alert alert-err hidden"></div>
+
+      <form id="entryForm" class="card" novalidate>
+        <div class="card-title">
+          <span id="formHeading">📝 新增 02 APP 紀錄</span>
+          <button type="button" id="btnResetForm" class="btn btn-outline btn-sm">清空</button>
+        </div>
+
+        <input type="hidden" id="editUuid" value="" />
+
+        <div class="field-row">
+          <div class="field">
+            <label for="fSite">工區<span class="req">*</span></label>
+            <select id="fSite" required>
+              <option value="">請選擇工區</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fDate">日期<span class="req">*</span></label>
+            <input type="date" id="fDate" required />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="fItem">工項（可輸入關鍵字搜尋或手打）<span class="req">*</span></label>
+          <input type="text" id="fItem" list="itemDatalist" placeholder="例：200型怪手、元鼎5T、定穎預拌混凝土" autocomplete="off" required />
+          <datalist id="itemDatalist"></datalist>
+          <div id="itemQuickHint" class="helper-text"></div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="fQty">數量<span class="req">*</span></label>
+            <input type="number" id="fQty" inputmode="decimal" step="any" min="0.0001" placeholder="請輸入數量" required />
+          </div>
+          <div class="field">
+            <label for="fUnit">單位<span class="req">*</span></label>
+            <input type="text" id="fUnit" placeholder="選工項後自動篩選" autocomplete="off" required />
+          </div>
+        </div>
+        <div id="unitChips" class="chip-bar" style="margin-top:-6px; margin-bottom:14px;"></div>
+
+        <div class="field">
+          <label for="fVendor">廠商（選填，點選可即時比價，亦可手打）</label>
+          <input type="text" id="fVendor" placeholder="可留空或直接輸入廠商名稱" autocomplete="off" />
+          <div id="vendorChips" class="chip-bar"></div>
+        </div>
+
+        <div class="ref-box">
+          <span>資料庫參考單價（依據）</span>
+          <strong id="refPriceDisplay">—</strong>
+        </div>
+
+        <div class="field">
+          <label for="fPrice">實際單價（可自由修改）<span class="req">*</span></label>
+          <input type="number" id="fPrice" inputmode="decimal" step="any" min="0" placeholder="自動帶出參考價，可手動改" required />
+        </div>
+
+        <label class="toggle-row" for="fTax">
+          <span>
+            <strong>已含稅</strong>
+            <div class="helper-text" style="margin:0;">未勾選者將於總表自動加計 5% 營業稅</div>
+          </span>
+          <input type="checkbox" id="fTax" />
+        </label>
+
+        <div class="field">
+          <label for="fNote">備註（選填）</label>
+          <textarea id="fNote" placeholder="施工位置、車次或特殊約定…"></textarea>
+        </div>
+
+        <div class="subtotal-banner">
+          <div>
+            <div style="font-size:13px;opacity:.85;">預估小計（02 APP 鎖定寫入）</div>
+            <div id="taxHint" style="font-size:12px;color:#cbd5e1;">未含稅（總表另計 5% 稅）</div>
+          </div>
+          <div id="subtotalDisplay" class="amount">$0</div>
+        </div>
+
+        <div class="btn-stack">
+          <button type="submit" class="btn btn-primary" id="btnSaveLocal">
+            💾 檢查無誤並存入手機本機（離線可用）
+          </button>
+          <button type="button" class="btn btn-success" id="btnSaveAndSync">
+            🛡️ 檢查無誤並立即安全上傳
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <!-- 分頁 2：待傳佇列與歷史 -->
+    <section id="view-queue" class="view">
+      <div class="card">
+        <div class="card-title">
+          <span>📤 手機本機待傳佇列（<span id="outboxCountLabel">0</span> 筆）</span>
+        </div>
+        <div id="syncAlertBox" class="alert hidden"></div>
+        <button type="button" id="btnSyncAll" class="btn btn-success" style="margin-bottom:12px;">
+          🛡️ 全部檢查無誤並安全上傳至試算表
+        </button>
+        <div id="outboxList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>✅ 已同步留底紀錄</span>
+          <button type="button" id="btnClearHistory" class="btn btn-outline btn-sm">清除留底</button>
+        </div>
+        <div id="historyList"></div>
+      </div>
+    </section>
+
+    <!-- 分頁 3：系統設定與主檔同步 -->
+    <section id="view-settings" class="view">
+      <div class="card">
+        <div class="card-title">🔐 雲端試算表安全連線設定</div>
+        <p class="helper-text" style="margin-top:0;margin-bottom:12px;">
+          設定值僅儲存於您本機手機內存（IndexedDB），絕不外傳。所有連線皆強制 HTTPS 並附加 HMAC-SHA256 防竄改簽章。
+        </p>
+        <div class="field">
+          <label for="cfgUrl">Google Apps Script Web App 網址（https://.../exec）</label>
+          <input type="url" id="cfgUrl" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="cfgSecret">API 安全密鑰（於試算表「🏗️ 工程管理」取得）</label>
+          <input type="password" id="cfgSecret" placeholder="貼上 64 字元隨機密鑰" autocomplete="off" />
+        </div>
+        <div class="btn-stack">
+          <button type="button" id="btnSaveCfg" class="btn btn-primary">💾 儲存本機連線設定</button>
+          <button type="button" id="btnSyncMaster" class="btn btn-accent">🔄 同步最新「成本資料庫」與工區清單</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">📊 本機離線快取與資安狀態</div>
+        <div id="diagInfo" style="font-size:14px; line-height:1.8;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">📱 安裝至手機桌面（支援完全離線使用）</div>
+        <div style="font-size:14px; line-height:1.7; color:#334155;">
+          <strong>• Android（Chrome）：</strong>點右上角「⋮」→「加到主畫面」或「安裝應用程式」。<br />
+          <strong>• iPhone（Safari）：</strong>點下方「分享（↑）」→「加入主畫面」。<br />
+          完成首次「同步成本資料庫」後，即使在無網路工地開啟桌面圖示，仍可正常選單記帳並存在本機內存。
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tab-bar" aria-label="主導覽列">
+    <button type="button" class="tab-btn active" data-tab="entry">
+      <span class="icon">📝</span>
+      <span>現場記帳</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="queue">
+      <span class="icon">📤</span>
+      <span>待傳佇列</span>
+      <span id="tabOutboxBadge" class="tab-count hidden">0</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="settings">
+      <span class="icon">⚙️</span>
+      <span>設定同步</span>
+    </button>
+  </nav>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
