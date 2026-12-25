@@ -126,6 +126,7 @@ function bindEvents() {
   $('btnApplyPair').addEventListener('click', handleManualPastePair);
   $('btnSaveCfg').addEventListener('click', handleSaveSettings);
   $('btnSyncMaster').addEventListener('click', () => handleSyncMaster(false));
+  $('btnExportPair').addEventListener('click', handleExportPairCode);
 }
 
 function switchTab(tabName) {
@@ -603,10 +604,11 @@ function showSyncAlert(type, htmlMsg) {
 
 function decodePairingToken(rawInput) {
   const txt = String(rawInput || '').trim();
-  const idx = txt.indexOf('#pair=');
-  const b64url = idx !== -1 ? txt.slice(idx + 6).trim() : txt.replace(/^pair=/, '').trim();
+  const matchHash = txt.match(/#pair=([A-Za-z0-9\-_=]+)/);
+  let b64url = matchHash ? matchHash[1] : txt.replace(/^pair=/i, '').replace(/\s+/g, '');
+  b64url = b64url.replace(/=+$/, '');
   if (!b64url || !/^[A-Za-z0-9\-_]+$/.test(b64url)) {
-    throw new Error('配對碼格式無效');
+    throw new Error('找不到有效配對碼（請確認內容包含 #pair=...，而非一般網址）');
   }
   const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64url.length + 3) % 4);
   const jsonStr = new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
@@ -616,6 +618,40 @@ function decodePairingToken(rawInput) {
     : (obj.d ? `https://script.google.com/macros/s/${String(obj.d).trim()}/exec` : '');
   const apiSecret = String(obj.s || '').trim();
   return { apiUrl, apiSecret };
+}
+
+function encodePairingToken(apiUrl, apiSecret) {
+  const m = String(apiUrl || '').match(/\/macros\/s\/([a-zA-Z0-9_\-]+)\/exec$/);
+  const payload = m ? { d: m[1], s: apiSecret } : { u: apiUrl, s: apiSecret };
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  const b64url = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `${window.location.origin}${window.location.pathname}#pair=${b64url}`;
+}
+
+async function handleExportPairCode() {
+  const apiUrl = $('cfgUrl').value.trim() || state.settings.apiUrl;
+  const apiSecret = $('cfgSecret').value.trim() || state.settings.apiSecret;
+  const check = validateApiSettings(apiUrl, apiSecret);
+  if (!check.ok) {
+    showCfgAlert('warn', '目前尚未有有效設定可複製：' + check.errors.join('；'));
+    return;
+  }
+  const link = encodePairingToken(apiUrl, apiSecret);
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(link);
+      showCfgAlert('ok', '✅ 已複製完整配對連結！現在可直接切到 iPhone 桌面「工程記帳」App → 設定同步 → 貼進最上方框框即可。');
+      showToast('✅ 已複製配對連結');
+      return;
+    }
+  } catch (_) {}
+  // 若系統剪貼簿權限受限，直接填入上方框框並選取方便手動複製
+  $('cfgPairInput').value = link;
+  $('cfgPairInput').focus();
+  $('cfgPairInput').select();
+  showCfgAlert('ok', '已產生配對連結於最上方框框，請長按全選複製後貼到桌面 App。');
 }
 
 async function applyPairingToken(rawInput) {
@@ -738,16 +774,29 @@ async function handleSyncMaster(skipSavePrompt = false) {
  */
 async function postSigned(action, dataObj) {
   const signedBody = await buildSignedRequest(action, dataObj, state.settings.apiSecret);
-  const resp = await fetch(state.settings.apiUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify(signedBody),
-    redirect: 'follow'
-  });
+  let resp;
+  try {
+    resp = await fetch(state.settings.apiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(signedBody),
+      credentials: 'omit',
+      redirect: 'follow'
+    });
+  } catch (netErr) {
+    throw new Error(
+      '連線遭阻擋（' + (netErr.message || 'Load failed') + '）。若瀏覽器正常但 iPhone 桌面 App 失敗，請確認 Apps Script「部署 → 管理部署作業」的『誰可以存取』必須為「所有人（Anyone）」！'
+    );
+  }
+  const text = await resp.text();
   if (!resp.ok) {
     throw new Error(`HTTP 錯誤碼 ${resp.status}`);
   }
-  return resp.json();
+  try {
+    return JSON.parse(text);
+  } catch (_) {
+    throw new Error('雲端回傳非 JSON（疑似要求登入 Google 帳號），請確認 Apps Script 部署權限「誰可以存取」已設為「所有人（Anyone）」！');
+  }
 }
 
 function renderDiagnostics() {
@@ -759,7 +808,7 @@ function renderDiagnostics() {
   const sitesText = (state.master.sites || []).map((s) => s.siteName).join('、') || '無';
 
   $('diagInfo').innerHTML = `
-    <div>• App 程式版本：<strong>v1.3.0（iOS 獨立 App 優化版）</strong></div>
+    <div>• App 程式版本：<strong>v1.3.1（iOS 獨立 App 優化版）</strong></div>
     <div>• 離線運作引擎（Service Worker）：<strong>${swSupport}</strong></div>
     <div>• 傳輸加密簽章（WebCrypto）：<strong>${cryptoSupport}</strong></div>
     <div>• 本機已快取工區：<strong>${escapeHtml(sitesText)}</strong></div>
