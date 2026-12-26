@@ -150,3 +150,115 @@ export async function buildSignedRequest(action, dataObj, apiSecret) {
     signature
   };
 }
+
+// ============================================================================
+// PAIR-V2 雙重保障臨時密碼解密（與 Code.gs 完全位元級互通）
+// ============================================================================
+
+async function hmacSha256HexWeb(message, keyStr) {
+  if (!crypto || !crypto.subtle) {
+    throw new Error('此瀏覽器環境未啟用 HTTPS WebCrypto，無法執行加密解鎖。');
+  }
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(String(keyStr)),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(String(message)));
+  return Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  return out;
+}
+
+function b64urlToBytes(b64url) {
+  const clean = String(b64url || '').replace(/-/g, '+').replace(/_/g, '/');
+  const padded = clean + '==='.slice((clean.length + 3) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function timingSafeEqualStr(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= (a.charCodeAt(i) ^ b.charCodeAt(i));
+  return diff === 0;
+}
+
+/**
+ * 解密由 Code.gs 產生之 PAIR-V2 加密配對封包
+ * @param {object} obj 解析後的 JSON 物件（含 v=2, d/u, n, exp, iv, ct, mac, fmt）
+ * @param {string} pinInput 使用者輸入的 6 位數臨時密碼
+ */
+export async function decryptPairingPayloadV2(obj, pinInput) {
+  const pin = String(pinInput || '').replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(pin)) {
+    throw new Error('請輸入電腦畫面上顯示的 6 位數數字臨時密碼。');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const exp = Number(obj.exp || 0);
+  if (!exp || nowSec > exp) {
+    throw new Error('⏰ 此配對 QR Code 已過期（超過 10 分鐘），請在電腦點擊「🔄 換新密碼與 QR」後重掃。');
+  }
+
+  const endpointKey = obj.d ? String(obj.d).trim() : String(obj.u || '').trim();
+  const apiUrl = obj.u
+    ? String(obj.u).trim()
+    : (obj.d ? `https://script.google.com/macros/s/${String(obj.d).trim()}/exec` : '');
+  const ivHex = String(obj.iv || '').trim();
+  const ctB64 = String(obj.ct || '').trim();
+  const macExpected = String(obj.mac || '').trim().toLowerCase();
+  const fmt = obj.fmt === 't' ? 't' : 'h';
+
+  if (!endpointKey || !ivHex || !ctB64 || !macExpected) {
+    throw new Error('加密配對碼資料不完整。');
+  }
+
+  let uHex = await hmacSha256HexWeb(`PAIR-V2|${ivHex}|${exp}`, pin);
+  for (let r = 0; r < 256; r++) {
+    uHex = await hmacSha256HexWeb(uHex, pin);
+  }
+  const kEncHex = await hmacSha256HexWeb(`ENC|${ivHex}`, uHex);
+  const kMacHex = await hmacSha256HexWeb(`MAC|${ivHex}`, uHex);
+
+  const macActual = (await hmacSha256HexWeb(`${endpointKey}|${exp}|${ivHex}|${ctB64}|${fmt}`, kMacHex)).slice(0, 24);
+  if (!timingSafeEqualStr(macActual, macExpected)) {
+    throw new Error('❌ 臨時密碼錯誤或 QR Code 遭竄改，已拒絕解鎖！');
+  }
+
+  const cipherBytes = b64urlToBytes(ctB64);
+  let keyStream = hexToBytes(kEncHex);
+  if (cipherBytes.length > 32) {
+    const kEnc2Hex = await hmacSha256HexWeb(`ENC2|${ivHex}`, uHex);
+    const merged = new Uint8Array(64);
+    merged.set(keyStream, 0);
+    merged.set(hexToBytes(kEnc2Hex), 32);
+    keyStream = merged;
+  }
+
+  const plainBytes = new Uint8Array(cipherBytes.length);
+  for (let i = 0; i < cipherBytes.length; i++) {
+    plainBytes[i] = cipherBytes[i] ^ keyStream[i % keyStream.length];
+  }
+
+  const apiSecret = fmt === 'h'
+    ? Array.from(plainBytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    : new TextDecoder().decode(plainBytes);
+
+  return {
+    apiUrl,
+    apiSecret,
+    name: obj.n ? String(obj.n).trim() : ''
+  };
+}

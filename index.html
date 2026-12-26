@@ -15,7 +15,7 @@
 </head>
 <body>
   <header class="app-header">
-    <h1>🏗️ 工程現場每日記帳</h1>
+    <h1>🏗️ 工程記帳 <span id="headerVerBadge" class="ver-pill">v1.5.0</span></h1>
     <span id="netStatus" class="net-pill">檢查網路…</span>
   </header>
 
@@ -24,7 +24,7 @@
     <select id="projectSwitcher" aria-label="切換目前標案">
       <option value="">— 尚未綁定標案 —</option>
     </select>
-    <button type="button" id="btnQuickAddProject" class="project-add-btn">＋新增</button>
+    <button type="button" id="btnQuickScanProject" class="project-add-btn">📷 掃碼</button>
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
@@ -165,6 +165,53 @@
     <section id="view-settings" class="view">
       <div id="cfgAlertBox" class="alert hidden"></div>
 
+      <div id="pinUnlockBox" class="pin-unlock-box hidden">
+        <div style="font-size:15px;font-weight:800;color:#92400e;margin-bottom:6px;">
+          🔐 已掃到加密配對 QR Code：<span id="pinUnlockProjectName">新標案</span>
+        </div>
+        <div id="pinUnlockExpireHint" class="helper-text" style="margin:0 0 10px;color:#78350f;">
+          請輸入電腦畫面上顯示的 6 位數臨時配對密碼以完成解鎖。
+        </div>
+        <div class="field" style="margin-bottom:10px;">
+          <input type="text" id="pinUnlockInput" class="pin-input" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="輸入 6 位密碼" autocomplete="one-time-code" />
+        </div>
+        <div class="btn-stack">
+          <button type="button" id="btnConfirmPinUnlock" class="btn btn-success">🔓 解鎖並立即新增／同步標案</button>
+          <button type="button" id="btnCancelPinUnlock" class="btn btn-outline btn-sm" style="width:100%;">取消</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">📷 直接掃描電腦 QR Code 新增標案（Android / iPhone 通用）</div>
+        <p class="helper-text" style="margin-top:0;margin-bottom:10px;">
+          不需經過 Safari、免複製貼上！打開桌面 App 直接按下方按鈕掃描電腦螢幕 QR Code，再輸入螢幕上的 <strong>6 位數臨時密碼</strong> 即可完成雙重加密綁定（不會覆蓋舊標案）。
+        </p>
+        <div class="btn-stack" style="margin-bottom:10px;">
+          <button type="button" id="btnStartScan" class="btn btn-primary">📷 開啟相機直接掃描 QR Code</button>
+          <button type="button" id="btnPhotoScan" class="btn btn-outline">📸 拍照／從相簿選取 QR Code 圖片（備援）</button>
+          <input type="file" id="qrFileInput" accept="image/*" capture="environment" class="hidden" />
+        </div>
+
+        <div id="scannerArea" class="hidden">
+          <div class="scanner-box">
+            <video id="qrVideo" playsinline muted autoplay></video>
+            <div class="scan-frame"></div>
+            <div id="scanStatusText" class="scan-hint">請將電腦螢幕上的 QR Code 對準黃框</div>
+          </div>
+          <canvas id="qrCanvas" class="hidden"></canvas>
+          <button type="button" id="btnStopScan" class="btn btn-danger" style="width:100%;">✖ 關閉相機</button>
+        </div>
+
+        <details style="margin-top:12px;">
+          <summary style="font-size:13px;font-weight:700;color:#475569;cursor:pointer;">或手動貼上配對連結（備用方式）</summary>
+          <div class="field" style="margin-top:10px;">
+            <label for="cfgPairInput">貼上配對連結（https://...#pair=...）</label>
+            <input type="text" id="cfgPairInput" placeholder="長按此處貼上配對連結" autocomplete="off" />
+          </div>
+          <button type="button" id="btnApplyPair" class="btn btn-success">🔓 套用配對連結</button>
+        </details>
+      </div>
+
       <div class="card">
         <div class="card-title">
           <span>📋 已綁定標案清單（<span id="projectCountLabel">0</span> 案）</span>
@@ -174,18 +221,6 @@
           支援 A、B、C 多標案同時記帳且完全隔離不混帳。標案結束結案時，點該案「🗑️ 結案移除」即可從手機移除（不影響雲端試算表歷史資料）。
         </p>
         <div id="projectList"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">⚡ 新增／綁定標案（掃 QR Code 或貼上配對連結）</div>
-        <p class="helper-text" style="margin-top:0;margin-bottom:10px;">
-          貼上新標案的配對連結會<strong>自動新增一筆標案</strong>（不會覆蓋舊標案）；貼上相同標案則更新其密鑰。
-        </p>
-        <div class="field">
-          <label for="cfgPairInput">貼上配對連結（https://...#pair=...）</label>
-          <input type="text" id="cfgPairInput" placeholder="長按此處貼上配對連結" autocomplete="off" />
-        </div>
-        <button type="button" id="btnApplyPair" class="btn btn-success">🔓 新增／套用配對並立即同步主檔</button>
       </div>
 
       <div class="card">
@@ -216,8 +251,9 @@
       </div>
 
       <div class="card">
-        <div class="card-title">📊 本機離線快取與資安狀態</div>
+        <div class="card-title">📊 本機離線快取、版本與資安狀態</div>
         <div id="diagInfo" style="font-size:14px; line-height:1.8;"></div>
+        <button type="button" id="btnCheckUpdate" class="btn btn-outline" style="margin-top:12px;">🔄 檢查並強制更新至最新版 App</button>
       </div>
 
       <div class="card">
@@ -247,6 +283,7 @@
     </button>
   </nav>
 
+  <script src="./jsqr.js"></script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

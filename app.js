@@ -3,16 +3,26 @@ import {
   generateUUID,
   validateRecord,
   validateApiSettings,
-  buildSignedRequest
+  buildSignedRequest,
+  decryptPairingPayloadV2
 } from './security.js';
 
-const APP_VERSION = 'v1.4.0（多標案 1 秒切換＋結案移除版）';
+const APP_VERSION_SHORT = 'v1.5.0';
+const APP_VERSION = 'v1.5.0（雙平台內建掃碼＋臨時密碼加密＋多標案版）';
 
 const state = {
   projects: [],        // [{ id, name, customName, apiUrl, apiSecret, master: { sites, items, syncedAt }, createdAt }]
   activeProjectId: '',
   outbox: [],          // 每筆皆含 projectId
   history: [],         // 每筆皆含 projectId
+  pendingEncryptedPair: null, // 等待輸入 6 位數臨時密碼解鎖的 PAIR-V2 物件
+  scanner: {
+    active: false,
+    stream: null,
+    timer: null,
+    detector: null,
+    frameTick: 0
+  },
   ui: {
     renamingProjectId: '',
     removingProjectId: '',
@@ -74,15 +84,18 @@ async function init() {
 
   await loadAndMigrateState();
 
+  $('headerVerBadge').textContent = APP_VERSION_SHORT;
   $('fDate').value = getTodayLocalISO();
 
-  const paired = await tryAutoPairFromHash();
+  const pairOutcome = await tryAutoPairFromHash();
 
   renderAll();
 
-  if (paired) {
+  if (pairOutcome === 'synced_ready') {
     switchTab('settings');
     await handleSyncMaster(true);
+  } else if (pairOutcome === 'need_pin') {
+    switchTab('settings');
   }
 }
 
@@ -178,11 +191,33 @@ function bindEvents() {
       await switchActiveProject(pickedId);
     }
   });
-  $('btnQuickAddProject').addEventListener('click', () => {
+  $('btnQuickScanProject').addEventListener('click', async () => {
     switchTab('settings');
-    $('cfgPairInput').focus();
-    showCfgAlert('ok', '💡 請掃描新標案 QR Code、貼上新標案配對連結，或點「＋手動新增」來加入新標案（不會覆蓋原有標案）。');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    await startQrScanner();
   });
+
+  // 內建雙平台相機掃碼與拍照備援
+  $('btnStartScan').addEventListener('click', startQrScanner);
+  $('btnStopScan').addEventListener('click', stopQrScanner);
+  $('btnPhotoScan').addEventListener('click', () => {
+    $('qrFileInput').value = '';
+    $('qrFileInput').click();
+  });
+  $('qrFileInput').addEventListener('change', handlePhotoQrScan);
+
+  // 臨時密碼解鎖面板
+  $('btnConfirmPinUnlock').addEventListener('click', handleConfirmPinUnlock);
+  $('btnCancelPinUnlock').addEventListener('click', closePinUnlockPanel);
+  $('pinUnlockInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleConfirmPinUnlock();
+    }
+  });
+
+  // 一鍵強制更新
+  $('btnCheckUpdate').addEventListener('click', handleCheckAppUpdate);
 
   $('fItemSelect').addEventListener('change', () => {
     const picked = $('fItemSelect').value;
@@ -266,6 +301,7 @@ function renderAll() {
 }
 
 function switchTab(tabName) {
+  if (tabName !== 'settings') stopQrScanner();
   document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
   document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
   $(`view-${tabName}`).classList.add('active');
@@ -1065,26 +1101,210 @@ function showSyncAlert(type, htmlMsg) {
 }
 
 // ============================================================================
-// QR Code / #pair 零外洩自動配對（支援多標案新增／更新，含標案名稱 n）
+// 雙平台內建 QR Code 掃描器（Android BarcodeDetector + iOS 本地 jsQR 雙引擎＋拍照備援）
 // ============================================================================
 
-function decodePairingToken(rawInput) {
+async function startQrScanner() {
+  if (state.scanner.active) return;
+  closePinUnlockPanel();
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showCfgAlert('warn', '此環境不支援即時鏡頭預覽，請改點下方「📸 拍照／從相簿選取 QR Code 圖片」一樣可以掃描！');
+    return;
+  }
+
+  $('scannerArea').classList.remove('hidden');
+  $('scanStatusText').textContent = '正在啟動後置相機…';
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      },
+      audio: false
+    });
+
+    state.scanner.stream = stream;
+    state.scanner.active = true;
+    state.scanner.frameTick = 0;
+
+    if ('BarcodeDetector' in window) {
+      try {
+        state.scanner.detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+      } catch (_) {
+        state.scanner.detector = null;
+      }
+    }
+
+    const video = $('qrVideo');
+    video.srcObject = stream;
+    video.setAttribute('playsinline', 'true');
+    await video.play();
+    $('scanStatusText').textContent = '請將電腦螢幕上的 QR Code 對準黃框';
+
+    state.scanner.timer = setInterval(scanOneVideoFrame, 180);
+  } catch (err) {
+    stopQrScanner();
+    showCfgAlert('err', '❌ 無法開啟相機（請確認已允許相機權限，或改用「📸 拍照掃描 QR Code」）：' + (err.message || String(err)));
+  }
+}
+
+function stopQrScanner() {
+  state.scanner.active = false;
+  if (state.scanner.timer) {
+    clearInterval(state.scanner.timer);
+    state.scanner.timer = null;
+  }
+  if (state.scanner.stream) {
+    state.scanner.stream.getTracks().forEach((t) => {
+      try { t.stop(); } catch (_) {}
+    });
+    state.scanner.stream = null;
+  }
+  const video = $('qrVideo');
+  if (video) {
+    try { video.pause(); } catch (_) {}
+    video.srcObject = null;
+  }
+  const area = $('scannerArea');
+  if (area) area.classList.add('hidden');
+}
+
+async function scanOneVideoFrame() {
+  if (!state.scanner.active) return;
+  const video = $('qrVideo');
+  if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+
+  state.scanner.frameTick++;
+
+  // 引擎 1：優先使用原生硬體 BarcodeDetector（Android Chrome）
+  if (state.scanner.detector) {
+    try {
+      const codes = await state.scanner.detector.detect(video);
+      if (codes && codes.length && codes[0].rawValue) {
+        await onQrCodeDecoded(codes[0].rawValue);
+        return;
+      }
+    } catch (_) {
+      state.scanner.detector = null;
+    }
+  }
+
+  // 引擎 2：純本機離線 jsQR（iPhone Safari / iPhone 桌面 App / 全平台通用）
+  if (typeof window.jsQR !== 'function') return;
+  const canvas = $('qrCanvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+
+  // 奇數幀掃中央取景框、偶數幀掃全畫面，兼顧近距離與遠距離
+  const cropCenter = (state.scanner.frameTick % 2 === 1);
+  const sx = cropCenter ? Math.floor(vw * 0.12) : 0;
+  const sy = cropCenter ? Math.floor(vh * 0.12) : 0;
+  const sw = cropCenter ? Math.floor(vw * 0.76) : vw;
+  const sh = cropCenter ? Math.floor(vh * 0.76) : vh;
+
+  const maxDim = 960;
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  const dw = Math.max(1, Math.floor(sw * scale));
+  const dh = Math.max(1, Math.floor(sh * scale));
+
+  canvas.width = dw;
+  canvas.height = dh;
+  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, dw, dh);
+  const imgData = ctx.getImageData(0, 0, dw, dh);
+  const found = window.jsQR(imgData.data, dw, dh, { inversionAttempts: 'attemptBoth' });
+  if (found && found.data) {
+    await onQrCodeDecoded(found.data);
+  }
+}
+
+async function handlePhotoQrScan(e) {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  stopQrScanner();
+
+  if (typeof window.jsQR !== 'function') {
+    showCfgAlert('err', '❌ 本機 QR 解碼模組尚未載入，請點「🔄 檢查並強制更新至最新版 App」後重試。');
+    return;
+  }
+
+  showCfgAlert('ok', '🔍 正在解析照片中的 QR Code…');
+  try {
+    const imgUrl = URL.createObjectURL(file);
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('無法讀取圖片'));
+      el.src = imgUrl;
+    });
+    URL.revokeObjectURL(imgUrl);
+
+    const canvas = $('qrCanvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    let decoded = '';
+
+    // 嘗試多組縮放尺度以提高高畫素手機照片辨識率
+    for (const targetMax of [1200, 800, 1600]) {
+      const scale = Math.min(1, targetMax / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.floor(img.width * scale));
+      const h = Math.max(1, Math.floor(img.height * scale));
+      canvas.width = w;
+      canvas.height = h;
+      ctx.drawImage(img, 0, 0, w, h);
+      const data = ctx.getImageData(0, 0, w, h);
+      const hit = window.jsQR(data.data, w, h, { inversionAttempts: 'attemptBoth' });
+      if (hit && hit.data) {
+        decoded = hit.data;
+        break;
+      }
+    }
+
+    if (!decoded) {
+      showCfgAlert('err', '❌ 照片中未能辨識到清晰 QR Code，請拉近對焦電腦螢幕上的 QR Code 再試一次。');
+      return;
+    }
+    await onQrCodeDecoded(decoded);
+  } catch (err) {
+    showCfgAlert('err', '❌ 照片解析失敗：' + (err.message || String(err)));
+  }
+}
+
+async function onQrCodeDecoded(rawText) {
+  stopQrScanner();
+  if (navigator.vibrate) {
+    try { navigator.vibrate(80); } catch (_) {}
+  }
+  await processIncomingPairText(rawText, '相機掃碼');
+}
+
+// ============================================================================
+// QR Code / #pair 零外洩自動配對（支援 PAIR-V2 臨時密碼雙重加密 ＋ 舊版向下相容）
+// ============================================================================
+
+function parsePairingEnvelope(rawInput) {
   const txt = String(rawInput || '').trim();
   const matchHash = txt.match(/#pair=([A-Za-z0-9\-_=]+)/);
   let b64url = matchHash ? matchHash[1] : txt.replace(/^pair=/i, '').replace(/\s+/g, '');
   b64url = b64url.replace(/=+$/, '');
   if (!b64url || !/^[A-Za-z0-9\-_]+$/.test(b64url)) {
-    throw new Error('找不到有效配對碼（請確認內容包含 #pair=...，而非一般網址）');
+    throw new Error('找不到有效配對碼（請確認掃描的是電腦「🏗️ 工程管理」產生的配對 QR Code）');
   }
   const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64url.length + 3) % 4);
   const jsonStr = new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
   const obj = JSON.parse(jsonStr);
+
+  if (obj && obj.v === 2) {
+    return { encrypted: true, envelope: obj };
+  }
   const apiUrl = obj.u
     ? String(obj.u).trim()
     : (obj.d ? `https://script.google.com/macros/s/${String(obj.d).trim()}/exec` : '');
   const apiSecret = String(obj.s || '').trim();
   const name = obj.n ? String(obj.n).trim() : '';
-  return { apiUrl, apiSecret, name };
+  return { encrypted: false, apiUrl, apiSecret, name };
 }
 
 function encodePairingToken(apiUrl, apiSecret, name = '') {
@@ -1096,6 +1316,86 @@ function encodePairingToken(apiUrl, apiSecret, name = '') {
   for (const b of bytes) bin += String.fromCharCode(b);
   const b64url = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   return `${window.location.origin}${window.location.pathname}#pair=${b64url}`;
+}
+
+function openPinUnlockPanel(envelope) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const exp = Number(envelope.exp || 0);
+  if (!exp || nowSec > exp) {
+    showCfgAlert('err', '⏰ 此配對 QR Code 已過期（超過 10 分鐘），請在電腦點「🔄 換新密碼與 QR」後重掃。');
+    return false;
+  }
+  state.pendingEncryptedPair = envelope;
+  $('pinUnlockProjectName').textContent = envelope.n || '新標案';
+  const expStr = new Date(exp * 1000).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  $('pinUnlockExpireHint').textContent = `請輸入電腦畫面上顯示的 6 位數臨時配對密碼（有效至 ${expStr}）`;
+  $('pinUnlockInput').value = '';
+  $('pinUnlockBox').classList.remove('hidden');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  setTimeout(() => $('pinUnlockInput').focus(), 100);
+  showCfgAlert('ok', '🔐 已讀取加密 QR Code！請在下方輸入電腦畫面的 6 位數臨時密碼完成解鎖。');
+  return true;
+}
+
+function closePinUnlockPanel() {
+  state.pendingEncryptedPair = null;
+  const box = $('pinUnlockBox');
+  if (box) box.classList.add('hidden');
+  const inp = $('pinUnlockInput');
+  if (inp) inp.value = '';
+}
+
+async function handleConfirmPinUnlock() {
+  if (!state.pendingEncryptedPair) return;
+  const pin = $('pinUnlockInput').value.trim();
+  const btn = $('btnConfirmPinUnlock');
+  btn.disabled = true;
+  btn.textContent = '🔓 驗證臨時密碼與解密中…';
+  try {
+    const { apiUrl, apiSecret, name } = await decryptPairingPayloadV2(state.pendingEncryptedPair, pin);
+    const check = validateApiSettings(apiUrl, apiSecret);
+    if (!check.ok) throw new Error(check.errors.join('；'));
+
+    const res = await upsertProject({ apiUrl, apiSecret, name, isCustomName: false });
+    closePinUnlockPanel();
+    renderAll();
+    const verb = res.isNew ? '已解鎖並新增標案' : '已解鎖並更新標案';
+    showCfgAlert('ok', `✅ ${verb}「${res.project.name}」，正在同步最新成本資料庫…`);
+    showToast(`✅ ${verb}：${res.project.name}`);
+    await handleSyncMaster(true);
+  } catch (err) {
+    showCfgAlert('err', err.message || String(err));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🔓 解鎖並立即新增／同步標案';
+  }
+}
+
+async function processIncomingPairText(rawText, sourceLabel = '配對碼') {
+  try {
+    const parsed = parsePairingEnvelope(rawText);
+    if (parsed.encrypted) {
+      openPinUnlockPanel(parsed.envelope);
+      return 'need_pin';
+    }
+    const check = validateApiSettings(parsed.apiUrl, parsed.apiSecret);
+    if (!check.ok) throw new Error(check.errors.join('；'));
+    const res = await upsertProject({
+      apiUrl: parsed.apiUrl,
+      apiSecret: parsed.apiSecret,
+      name: parsed.name,
+      isCustomName: false
+    });
+    renderAll();
+    const verb = res.isNew ? '已新增並切換至標案' : '已更新標案設定';
+    showCfgAlert('ok', `🔐 ${sourceLabel}成功：${verb}「${res.project.name}」，正在同步主檔…`);
+    showToast(`🔐 ${verb}：${res.project.name}`);
+    await handleSyncMaster(true);
+    return 'synced_ready';
+  } catch (err) {
+    showCfgAlert('err', `❌ ${sourceLabel}失敗：` + (err.message || String(err)));
+    return 'error';
+  }
 }
 
 async function handleExportPairCode() {
@@ -1112,7 +1412,7 @@ async function handleExportPairCode() {
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(link);
-      showCfgAlert('ok', `✅ 已複製「${name || '目前標案'}」的配對連結！切到桌面 App → 設定同步 → 貼進配對框即可。`);
+      showCfgAlert('ok', `✅ 已複製「${name || '目前標案'}」的配對連結！切到另一裝置 → 設定同步 → 貼進配對框即可。`);
       showToast('✅ 已複製配對連結');
       return;
     }
@@ -1120,16 +1420,7 @@ async function handleExportPairCode() {
   $('cfgPairInput').value = link;
   $('cfgPairInput').focus();
   $('cfgPairInput').select();
-  showCfgAlert('ok', '已產生配對連結於上方框框，請長按全選複製後貼到桌面 App。');
-}
-
-async function applyPairingToken(rawInput) {
-  const { apiUrl, apiSecret, name } = decodePairingToken(rawInput);
-  const check = validateApiSettings(apiUrl, apiSecret);
-  if (!check.ok) {
-    throw new Error(check.errors.join('；'));
-  }
-  return await upsertProject({ apiUrl, apiSecret, name, isCustomName: false });
+  showCfgAlert('ok', '已產生配對連結於配對框中，請長按全選複製。');
 }
 
 function showCfgAlert(type, msg) {
@@ -1141,19 +1432,31 @@ function showCfgAlert(type, msg) {
 
 async function tryAutoPairFromHash() {
   const hash = window.location.hash || '';
-  if (!hash.startsWith('#pair=')) return false;
+  if (!hash.startsWith('#pair=')) return 'none';
   try {
     history.replaceState(null, '', window.location.pathname + window.location.search);
   } catch (_) {}
   try {
-    const res = await applyPairingToken(hash);
+    const parsed = parsePairingEnvelope(hash);
+    if (parsed.encrypted) {
+      openPinUnlockPanel(parsed.envelope);
+      return 'need_pin';
+    }
+    const check = validateApiSettings(parsed.apiUrl, parsed.apiSecret);
+    if (!check.ok) throw new Error(check.errors.join('；'));
+    const res = await upsertProject({
+      apiUrl: parsed.apiUrl,
+      apiSecret: parsed.apiSecret,
+      name: parsed.name,
+      isCustomName: false
+    });
     const verb = res.isNew ? '已新增並切換至新標案' : '已更新標案安全設定';
     showCfgAlert('ok', `🔐 ${verb}「${res.project.name}」，正在同步主檔…`);
     showToast(`🔐 ${verb}：${res.project.name}`);
-    return true;
+    return 'synced_ready';
   } catch (err) {
     showCfgAlert('err', '❌ QR Code 配對失敗：' + (err.message || String(err)));
-    return false;
+    return 'error';
   }
 }
 
@@ -1163,15 +1466,37 @@ async function handleManualPastePair() {
     showCfgAlert('warn', '請先在上方框框長按「貼上」配對連結，再點選套用。');
     return;
   }
-  try {
-    const res = await applyPairingToken(input);
+  const outcome = await processIncomingPairText(input, '配對連結');
+  if (outcome === 'need_pin' || outcome === 'synced_ready') {
     $('cfgPairInput').value = '';
-    renderAll();
-    const verb = res.isNew ? '已新增標案' : '已更新標案';
-    showCfgAlert('ok', `🔐 ${verb}「${res.project.name}」，正在連線同步最新成本資料庫…`);
-    await handleSyncMaster(true);
+  }
+}
+
+async function handleCheckAppUpdate() {
+  if (!navigator.onLine) {
+    showCfgAlert('warn', '🟠 目前處於離線狀態，請先連上網路再檢查更新。');
+    return;
+  }
+  const btn = $('btnCheckUpdate');
+  btn.disabled = true;
+  btn.textContent = '🔄 正在清除舊快取並重新載入最新版…';
+  try {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      for (const reg of regs) {
+        try { await reg.update(); } catch (_) {}
+      }
+    }
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+    showToast('🔄 正在載入最新版 App…');
+    window.location.reload();
   } catch (err) {
-    showCfgAlert('err', '❌ 配對連結格式錯誤：' + (err.message || String(err)));
+    btn.disabled = false;
+    btn.textContent = '🔄 檢查並強制更新至最新版 App';
+    showCfgAlert('err', '更新檢查失敗：' + (err.message || String(err)));
   }
 }
 

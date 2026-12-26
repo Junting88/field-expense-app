@@ -1,14 +1,15 @@
 /**
- * Service Worker — v1.4.0（多標案 1 秒切換＋安全結案移除版）
+ * Service Worker — v1.5.0（雙平台內建掃碼＋臨時密碼加密＋多標案版）
  * 有網路時優先取得最新版並更新快取；無網路（飛航模式／山區工地）立刻讀取本機離線快取。
  */
-const CACHE_NAME = 'field-expense-pwa-v1.4.0';
+const CACHE_NAME = 'field-expense-pwa-v1.5.0';
 const CORE_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './db.js',
   './security.js',
+  './jsqr.js',
   './app.js',
   './manifest.json',
   './icon.svg'
